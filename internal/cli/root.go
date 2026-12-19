@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"errors"
-
 	"github.com/spf13/cobra"
 )
 
@@ -40,12 +38,4 @@ func addSharedFlags(cmd *cobra.Command, cfg *commandConfig) {
 	pflags.BoolVar(&cfg.BypassDNS, "bypass-dns", false, "never route DNS traffic through the proxy")
 	pflags.BoolVar(&cfg.NoUDP, "no-udp", false, "disable UDP support in the local relay")
 	pflags.StringVar(&cfg.ConfigFile, "config", "", "explicit config file (default: ~/.config/gg-ng/config.toml + $GG_* env)")
-}
-
-// runWrap is the main wrapper path: resolve node -> start relay -> trace child.
-func runWrap(cfg *commandConfig, args []string) error {
-	if len(args) == 0 {
-		return errors.New("no command given: gg-ng needs a command to run, e.g. gg-ng curl https://ifconfig.me")
-	}
-	return errors.New("wrap path not implemented yet")
 }
