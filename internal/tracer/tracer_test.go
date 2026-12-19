@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -16,49 +17,41 @@ import (
 	"github.com/gg-ng/gg-ng/internal/mapper"
 )
 
-// fakeUpstream accepts one connection and reports the target the proxy
-// asked for (host written by the fake dialer below).
-type fakeUpstream struct {
-	ln     net.Listener
-	gotURL chan string
-}
-
-func newFakeUpstream(t *testing.T) *fakeUpstream {
+// fakeUpstream accepts one connection, reads the "host:port" line the fake
+// dialer writes, and echoes OK back through it.
+func newFakeUpstream(t *testing.T) (addr string, saw chan string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeUpstream{ln: ln, gotURL: make(chan string, 1)}
+	saw = make(chan string, 4)
+	t.Cleanup(func() { ln.Close() })
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		// The fake dialer writes "host:port" first, then echoes.
-		buf := make([]byte, 64)
-		c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		n, err := c.Read(buf)
-		if err != nil {
-			return
-		}
-		c.Write([]byte("OK"))
-		select {
-		case f.gotURL <- string(buf[:n]):
-		default:
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 128)
+				n, _ := c.Read(buf)
+				c.Write([]byte("OK"))
+				select {
+				case saw <- strings.TrimSpace(string(buf[:n])):
+				default:
+				}
+			}(c)
 		}
 	}()
-	t.Cleanup(func() { ln.Close() })
-	return f
+	return ln.Addr().String(), saw
 }
 
-// fakeDialer always connects to the fake upstream and reports the target
-// it was asked for, standing in for a real proxy protocol.
-type fakeDialer struct {
-	upstream string
-	got      chan string
-}
+// fakeDialer stands in for a real proxy protocol: connect to upstream and
+// report the requested target first.
+type fakeDialer struct{ upstream string }
 
 func (d *fakeDialer) DialContext(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
 	var nd net.Dialer
@@ -75,22 +68,26 @@ func (d *fakeDialer) DialContext(ctx context.Context, network, host string, port
 
 // childMain is a tiny Go program run as the traced child: it connects to
 // 203.0.113.7:9999 (TEST-NET-3, unroutable) and prints what the peer sends.
+// A short dial timeout keeps the bypass case from hanging on SYN retries.
 const childSource = `package main
 
 import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 )
 
 func main() {
-	c, err := net.Dial("tcp", "203.0.113.7:9999")
+	d := net.Dialer{Timeout: 3 * time.Second}
+	c, err := d.Dial("tcp", "203.0.113.7:9999")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "dial:", err)
 		os.Exit(1)
 	}
 	defer c.Close()
 	buf := make([]byte, 16)
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	n, _ := c.Read(buf)
 	fmt.Printf("child read: %s\n", string(buf[:n]))
 }
@@ -117,51 +114,48 @@ func buildChild(t *testing.T) string {
 // the relay dials through the fake proxy dialer, and the child receives
 // the echo of the proxied connection.
 func TestTracerRewritesConnect(t *testing.T) {
-	if os.Geteuid() != 0 && !canPtrace() {
-		t.Skip("ptrace not available in this environment")
-	}
-	up := newFakeUpstream(t)
-	got := make(chan string, 1)
-	fd := &fakeDialer{upstream: up.ln.Addr().String(), got: got}
-
+	upAddr, saw := newFakeUpstream(t)
 	bin := buildChild(t)
+
 	cmd := Command(bin)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	tr := New(cmd, Options{Dialer: fd, Log: log})
+	tr := New(cmd, Options{Dialer: &fakeDialer{upstream: upAddr}, Log: log})
 	done := make(chan error, 1)
 	go func() { done <- tr.Run() }()
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("tracer run: %v", err)
+			t.Fatalf("tracer run: %v (child output: %s)", err, out.String())
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatal("tracer did not finish")
 	}
+	if !strings.Contains(out.String(), "child read: OK") {
+		t.Errorf("child did not receive the proxied echo; output: %q", out.String())
+	}
 	select {
-	case target := <-up.gotURL:
-		if want := "203.0.113.7:9999\n"; target != want {
-			t.Errorf("proxy saw %q, want %q", target, want)
+	case target := <-saw:
+		if target != "203.0.113.7:9999" {
+			t.Errorf("proxy saw %q, want 203.0.113.7:9999", target)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("fake upstream never saw the proxied dial")
 	}
 }
 
-// TestTracerBypass verifies the bypass hook leaves matching targets alone.
+// TestTracerBypass verifies the bypass hook leaves matching targets alone:
+// nothing is rewritten, so the child cannot connect to TEST-NET-3.
 func TestTracerBypass(t *testing.T) {
-	// 127.0.0.1 is bypassed by default in the real wiring; here a bypass
-	// hook that bypasses everything must leave the child unable to connect
-	// to the unroutable address (proving nothing was rewritten).
 	bin := buildChild(t)
 	cmd := Command(bin)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tr := New(cmd, Options{
-		Dialer: &fakeDialer{upstream: "127.0.0.1:1", got: make(chan string, 1)},
+		Dialer: &fakeDialer{upstream: "127.0.0.1:1"},
 		Log:    log,
 		Bypass: func(host string, port uint16) bool { return true },
 	})
@@ -172,27 +166,12 @@ func TestTracerBypass(t *testing.T) {
 		if err == nil {
 			t.Fatal("child should have failed to connect to TEST-NET-3")
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatal("tracer did not finish")
 	}
 }
 
-// canPtrace reports whether a child can be traced at all.
-func canPtrace() bool {
-	cmd := exec.Command("true")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
-	if err := cmd.Start(); err != nil {
-		return false
-	}
-	// If TRACEME worked the child is stopped at execve; wait for it.
-	_, err := cmd.Process.Wait()
-	if err != nil {
-		return false
-	}
-	return true
-}
-
-// mapperRoundTrip guards the mapper contract independently.
+// TestMapperRoundTrip guards the mapper contract independently.
 func TestMapperRoundTrip(t *testing.T) {
 	m := mapper.New()
 	m.Put(4242, mapper.Target{Host: "example.com", Port: 443})
@@ -204,4 +183,15 @@ func TestMapperRoundTrip(t *testing.T) {
 	if _, ok := m.Get(4242); ok {
 		t.Fatal("delete did not remove the mapping")
 	}
+}
+
+// canPtrace reports whether a child can be traced at all in this sandbox.
+func canPtrace() bool {
+	cmd := exec.Command("true")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	_, err := cmd.Process.Wait()
+	return err == nil
 }

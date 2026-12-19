@@ -21,17 +21,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/gg-ng/gg-ng/internal/mapper"
+	"github.com/gg-ng/gg-ng/internal/relay"
+	"golang.org/x/sys/unix"
 	"log/slog"
 	"net"
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
-
-	"golang.org/x/sys/unix"
-
-	"github.com/gg-ng/gg-ng/internal/mapper"
-	"github.com/gg-ng/gg-ng/internal/relay"
 )
 
 // BypassFunc decides whether a destination should bypass the proxy.
@@ -45,7 +44,11 @@ type Tracer struct {
 	m      *mapper.Mapper
 	bypass BypassFunc
 	d      Dialer
-
+	// seenExec suppresses the synthetic SIGTRAP of the first execve stop
+	// only; later traps (breakpoints, real traps) are forwarded.
+	seenExec map[int]bool
+	// live tracks every traced tid, so teardown can kill stragglers.
+	live   map[int]bool
 	mu     sync.Mutex
 	relays []*relay.Relay
 }
@@ -67,11 +70,13 @@ type Options struct {
 // NOT started yet; Run() starts it and fills the pid.
 func New(cmd *exec.Cmd, opts Options) *Tracer {
 	return &Tracer{
-		cmd:    cmd,
-		log:    opts.Log,
-		m:      mapper.New(),
-		bypass: opts.Bypass,
-		d:      opts.Dialer,
+		cmd:      cmd,
+		log:      opts.Log,
+		m:        mapper.New(),
+		bypass:   opts.Bypass,
+		d:        opts.Dialer,
+		seenExec: map[int]bool{},
+		live:     map[int]bool{},
 	}
 }
 
@@ -83,66 +88,159 @@ func Command(name string, args ...string) *exec.Cmd {
 }
 
 // Run starts the child and traces it until it exits. The returned error is
-// the child's exit status (nil on code 0).
+// the child's exit status (nil on code 0). Run reaps the child itself;
+// do not call cmd.Wait() afterwards.
 func (t *Tracer) Run() error {
 	if err := t.cmd.Start(); err != nil {
 		return fmt.Errorf("start child: %w", err)
 	}
 	t.pid = t.cmd.Process.Pid
-	if err := unix.PtraceSetOptions(t.pid, unix.PTRACE_O_EXITKILL|unix.PTRACE_O_TRACESYSGOOD); err != nil {
-		return fmt.Errorf("ptrace setoptions: %w", err)
+	// EXITKILL: tracees die with us. TRACESYSGOOD: syscall stops carry
+	// SIGTRAP|0x80 so they cannot be confused with real traps.
+	// TRACECLONE/TRACEFORK: Go programs dial from worker threads spawned
+	// via clone(); without following them those connects escape the
+	// rewrite (this is what makes Go programs hard for proxychains).
+	// TRACEEXEC: execs stop with an explicit event instead of a bare trap —
+	// but only if the options are installed BEFORE the child execs, which
+	// is why the initial SIGSTOP of TRACEME is consumed here first.
+	const opts = unix.PTRACE_O_EXITKILL |
+		unix.PTRACE_O_TRACESYSGOOD |
+		unix.PTRACE_O_TRACECLONE |
+		unix.PTRACE_O_TRACEFORK |
+		unix.PTRACE_O_TRACEEXEC
+	// Consume the initial SIGSTOP so setoptions wins the race against exec.
+	var st unix.WaitStatus
+	if wpid, err := unix.Wait4(t.pid, &st, 0, nil); err == nil && wpid == t.pid && st.Stopped() {
+		if err := unix.PtraceSetOptions(t.pid, opts); err != nil && !errors.Is(err, unix.ESRCH) {
+			return fmt.Errorf("ptrace setoptions: %w", err)
+		}
+		// Resume with syscall tracing from the very first instruction after
+		// the (not yet happened) exec.
+		if err := unix.PtraceSyscall(t.pid, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+			return fmt.Errorf("ptrace syscall: %w", err)
+		}
+	} else if err := unix.PtraceSetOptions(t.pid, opts); err != nil && !errors.Is(err, unix.ESRCH) {
+		// Child already died or never stopped; fall into the loop to reap it.
+		_ = err
 	}
 	return t.traceLoop()
 }
 
-// traceLoop is the wait/syscall loop: syscall stops are inspected, signals
-// are forwarded untouched, exit ends the loop.
+// traceLoop waits on ALL traced threads (-1 + __WALL). Every thread's
+// syscall-enter connect() is a rewrite candidate; threads arriving via
+// clone/fork are traced automatically.
 func (t *Tracer) traceLoop() error {
+	// started marks tids that have reached their first event/syscall stop (so
+	// a bare SIGTRAP before that is the synthetic exec trap; later traps are
+	// real program traps and forwarded).
+	started := map[int]bool{}
 	var regs unix.PtraceRegs
-	entering := true
 	for {
 		var status unix.WaitStatus
-		wpid, err := unix.Wait4(t.pid, &status, 0, nil)
-		if err != nil || wpid != t.pid {
+		wpid, err := unix.Wait4(-1, &status, unix.WALL, nil)
+		if err != nil {
 			return fmt.Errorf("wait: %w", err)
 		}
-		if status.Exited() {
-			t.closeRelays()
-			if code := status.ExitStatus(); code != 0 {
-				return fmt.Errorf("child exited with code %d", code)
-			}
-			return nil
+		if wpid <= 0 {
+			continue
 		}
-		if status.Signaled() {
-			t.closeRelays()
-			return nil
+		t.live[wpid] = true
+		if status.Exited() || status.Signaled() {
+			delete(t.live, wpid)
+			if wpid == t.pid {
+				t.closeRelays()
+				t.reapRemaining()
+				if status.Signaled() {
+					return fmt.Errorf("child killed by signal %s", status.Signal())
+				}
+				if code := status.ExitStatus(); code != 0 {
+					return fmt.Errorf("child exited with code %d", code)
+				}
+				return nil
+			}
+			// A worker thread or forked child ended; keep going.
+			delete(started, wpid)
+			continue
 		}
 		if !status.Stopped() {
 			continue
 		}
-		switch status.StopSignal() {
-		case syscall.SIGTRAP | 0x80: // syscall stop (TRACESYSGOOD)
-			if err := unix.PtraceGetRegs(t.pid, &regs); err != nil {
-				return fmt.Errorf("getregs: %w", err)
+		sig := status.StopSignal()
+		event := int(uint32(status) >> 16)
+		switch {
+		case event == unix.PTRACE_EVENT_CLONE || event == unix.PTRACE_EVENT_FORK:
+			// The new thread/child is auto-attached and will report its own
+			// initial SIGSTOP; resume the parent. Event stops carry no
+			// pending signal, so the trap is suppressed (signal 0).
+			started[wpid] = true
+			_ = unix.PtraceSyscall(wpid, 0)
+		case event == unix.PTRACE_EVENT_EXEC:
+			// Exec completed; resume into the new image. No pending signal.
+			started[wpid] = true
+			_ = unix.PtraceSyscall(wpid, 0)
+		case sig == syscall.SIGTRAP|0x80: // syscall stop (TRACESYSGOOD)
+			started[wpid] = true
+			if err := unix.PtraceGetRegs(wpid, &regs); err == nil {
+				// Enter detection by register state (robust against threads
+				// cloned mid-syscall, where enter/exit toggling desyncs): on
+				// x86-64 a syscall-enter stop has Rax == -ENOSYS (the kernel
+				// hasn't executed the call yet).
+				if isSyscallEnter(&regs) {
+					t.rewriteConnect(wpid, &regs)
+				}
 			}
-			if entering {
-				t.rewriteConnect(t.pid, &regs)
-				entering = false
+			_ = unix.PtraceSyscall(wpid, 0)
+		case sig == syscall.SIGTRAP:
+			// Bare trap with no event: the synthetic stop raised by
+			// PTRACE_TRACEME's exec. Resume with PTRACE_CONT and the signal
+			// suppressed; switching to PTRACE_SYSCALL here makes the kernel
+			// re-raise the pending trap forever. Real program traps after
+			// this point are delivered (forwarded) normally.
+			if !started[wpid] {
+				_ = unix.PtraceCont(wpid, 0)
 			} else {
-				entering = true
+				_ = unix.PtraceSyscall(wpid, int(sig))
 			}
-			if err := unix.PtraceSyscall(t.pid, 0); err != nil {
-				return fmt.Errorf("ptrace syscall: %w", err)
-			}
-		case syscall.SIGTRAP, syscall.SIGSTOP:
-			if err := unix.PtraceSyscall(t.pid, 0); err != nil {
-				return fmt.Errorf("ptrace syscall (exec): %w", err)
-			}
+		case sig == syscall.SIGSTOP:
+			// Group-stop / initial stop of a fresh thread: resume with the
+			// signal suppressed (re-sending SIGSTOP would re-stop it).
+			_ = unix.PtraceSyscall(wpid, 0)
 		default:
-			// Forward genuine signals to the child untouched.
-			if err := unix.PtraceSyscall(t.pid, int(status.StopSignal())); err != nil {
-				return fmt.Errorf("ptrace syscall (sig %d): %w", status.StopSignal(), err)
-			}
+			// Forward genuine signals (SIGURG powers Go's preemption).
+			_ = unix.PtraceSyscall(wpid, int(sig))
+		}
+	}
+}
+
+// isSyscallEnter reports whether a syscall stop is the entry half, using
+// the x86-64 convention Rax == -ENOSYS at enter (the kernel stub writes it
+// before executing). This survives threads created mid-syscall, unlike
+// toggling per-tid state.
+func isSyscallEnter(regs *unix.PtraceRegs) bool {
+	return int64(regs.Rax) == -int64(unix.ENOSYS)
+}
+
+// reapRemaining kills leftover tracees (threads outliving the main thread
+// would otherwise sit stopped forever) and drains their exit statuses
+// without blocking: a bounded WNOHANG sweep.
+func (t *Tracer) reapRemaining() {
+	t.mu.Lock()
+	tids := make([]int, 0, len(t.live))
+	for tid := range t.live {
+		tids = append(tids, tid)
+	}
+	t.mu.Unlock()
+	for _, tid := range tids {
+		if tid != t.pid {
+			_ = syscall.Kill(tid, syscall.SIGKILL)
+		}
+	}
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		var st unix.WaitStatus
+		wpid, err := unix.Wait4(-1, &st, unix.WNOHANG|unix.WALL, nil)
+		if err != nil || wpid <= 0 {
+			time.Sleep(2 * time.Millisecond)
 		}
 	}
 }
