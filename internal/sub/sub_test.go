@@ -29,7 +29,7 @@ func TestParsePlainLinkList(t *testing.T) {
 }
 
 func TestParseBase64WholePayload(t *testing.T) {
-	payload := base64.StdEncoding.EncodeToString([]byte(ssLink1+"\n"+trojanLn+"\n"))
+	payload := base64.StdEncoding.EncodeToString([]byte(ssLink1 + "\n" + trojanLn + "\n"))
 	nodes, err := Parse([]byte(payload))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
