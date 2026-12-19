@@ -12,13 +12,13 @@ const EnvPrefix = "GG_"
 // the documented knobs; they override the config file but are overridden by
 // command-line flags.
 var EnvMappings = map[string]Key{
-	"GG_NODE":        KeyNode,
+	"GG_NODE":         KeyNode,
 	"GG_SUBSCRIPTION": KeySubLink,
-	"GG_SELECT":      KeySubSelect,
-	"GG_LOG_LEVEL":   KeyLogLevel,
-	"GG_NO_UDP":      KeyNoUDP,
-	"GG_PROXY_DNS":   KeyProxyDNS,
-	"GG_CONFIG":      Key(""), // path override, handled by DefaultPath
+	"GG_SELECT":       KeySubSelect,
+	"GG_LOG_LEVEL":    KeyLogLevel,
+	"GG_NO_UDP":       KeyNoUDP,
+	"GG_PROXY_DNS":    KeyProxyDNS,
+	"GG_CONFIG":       Key(""), // path override, handled by DefaultPath
 }
 
 // ApplyEnv overlays $GG_* variables on top of the store's current values.
