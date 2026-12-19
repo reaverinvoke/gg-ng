@@ -1,0 +1,14 @@
+# binaries
+/gg-ng
+/gg-ng-*
+/dist/
+*.exe
+
+# test artifacts
+*.test
+*.out
+
+# editor/OS
+.idea/
+.vscode/
+.DS_Store
