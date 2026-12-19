@@ -1,0 +1,29 @@
+version: 2
+
+before:
+  hooks: []
+
+builds:
+  - id: gg-ng
+    main: ./cmd/gg-ng
+    binary: gg-ng
+    env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64, 386, arm]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w
+      - -X github.com/gg-ng/gg-ng/internal/buildinfo.Version={{.Version}}
+      - -X github.com/gg-ng/gg-ng/internal/buildinfo.Commit={{.ShortCommit}}
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    name_template: 'gg-ng_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+
+checksum:
+  name_template: 'SHA256SUMS'
+  algorithm: sha256
+
+changelog:
+  sort: asc

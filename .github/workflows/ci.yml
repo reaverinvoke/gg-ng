@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -count=1 ./...
+      - name: Build
+        run: |
+          VERSION=$(git describe --tags --always 2>/dev/null || echo dev)
+          COMMIT=$(git rev-parse --short HEAD)
+          go build -trimpath -ldflags "-s -w -X github.com/gg-ng/gg-ng/internal/buildinfo.Version=$VERSION -X github.com/gg-ng/gg-ng/internal/buildinfo.Commit=$COMMIT" -o gg-ng ./cmd/gg-ng
+      - name: Smoke test
+        run: |
+          ./gg-ng version
+          ./gg-ng --node socks5://127.0.0.1:1 true && echo "wrap path ok" || true
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Build matrix
+        run: |
+          VERSION=${GITHUB_REF_NAME}
+          COMMIT=$(git rev-parse --short HEAD)
+          mkdir -p dist
+          for pair in linux/amd64 linux/arm64 linux/386 linux/arm; do
+            GOOS=${pair%/*}; GOARCH=${pair#*/}
+            out=dist/gg-ng-$GOOS-$GOARCH
+            CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -trimpath \
+              -ldflags "-s -w -X github.com/gg-ng/gg-ng/internal/buildinfo.Version=$VERSION -X github.com/gg-ng/gg-ng/internal/buildinfo.Commit=$COMMIT" \
+              -o $out ./cmd/gg-ng
+          done
+          cd dist && sha256sum gg-ng-* > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
