@@ -22,29 +22,29 @@ import (
 type Key string
 
 const (
-	KeyNode           Key = "node"
-	KeySubLink        Key = "subscription.link"
-	KeySubSelect      Key = "subscription.select"
-	KeySubCache       Key = "subscription.cache_last_node"
-	KeyNoUDP          Key = "no_udp"
-	KeyTestNode       Key = "test_node_before_use"
-	KeyLogLevel       Key = "log_level"
-	KeyProxyDNS       Key = "proxy_dns"
-	KeyBypassDNS      Key = "bypass_dns"
-	KeyCacheLastNode  Key = "cache.subscription.last_node"
+	KeyNode          Key = "node"
+	KeySubLink       Key = "subscription.link"
+	KeySubSelect     Key = "subscription.select"
+	KeySubCache      Key = "subscription.cache_last_node"
+	KeyNoUDP         Key = "no_udp"
+	KeyTestNode      Key = "test_node_before_use"
+	KeyLogLevel      Key = "log_level"
+	KeyProxyDNS      Key = "proxy_dns"
+	KeyBypassDNS     Key = "bypass_dns"
+	KeyCacheLastNode Key = "cache.subscription.last_node"
 )
 
 // Defaults records the default value for each known key.
 var Defaults = map[Key]any{
-	KeyNode:      "",
-	KeySubLink:   "",
-	KeySubSelect: "first",
-	KeySubCache:  true,
-	KeyNoUDP:     false,
-	KeyTestNode:  true,
-	KeyLogLevel:  "info",
-	KeyProxyDNS:  false,
-	KeyBypassDNS: true,
+	KeyNode:          "",
+	KeySubLink:       "",
+	KeySubSelect:     "first",
+	KeySubCache:      true,
+	KeyNoUDP:         false,
+	KeyTestNode:      true,
+	KeyLogLevel:      "info",
+	KeyProxyDNS:      false,
+	KeyBypassDNS:     true,
 	KeyCacheLastNode: "",
 }
 
