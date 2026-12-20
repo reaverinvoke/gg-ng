@@ -48,7 +48,8 @@ func Parse(payload []byte) ([]*link.Node, error) {
 }
 
 // parseLinkList parses newline (or whitespace) separated share-links.
-// Unsupported schemes (vmess:// etc.) are skipped, like gg does.
+// Unsupported schemes (vmess:// etc.) are skipped for now — gg does support
+// VMess; implementing it is tracked in ROADMAP.md (P0).
 func parseLinkList(s string) []*link.Node {
 	var out []*link.Node
 	for _, raw := range strings.Fields(s) {

@@ -96,7 +96,7 @@ Subscription formats: plain/base64 link lists, SIP008 JSON, Clash YAML (no exter
 ```
 -n, --node string          proxy share-link
     --subscription string   subscription URL
--s, --select string        first (default) | fastest | interactive
+-s, --select string        first (default) | fastest | interactive (falls back to first for now, see ROADMAP.md)
 -l, --loglevel string      trace|debug|info|warn|error
     --bypass-dns           never route DNS through the proxy
     --no-udp               disable UDP relay support

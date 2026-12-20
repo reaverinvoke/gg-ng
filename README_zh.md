@@ -96,7 +96,7 @@ gg-ng bash     # 整个 shell 被追踪，其中所有命令都走代理
 ```
 -n, --node string          代理 share-link
     --subscription string   订阅 URL
--s, --select string        first（默认）| fastest | interactive
+-s, --select string        first（默认）| fastest | interactive（暂回退为 first，见 ROADMAP.md）
 -l, --loglevel string      trace|debug|info|warn|error
     --bypass-dns           DNS 永不走路由代理
     --no-udp               禁用 UDP 中继
