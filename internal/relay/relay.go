@@ -28,14 +28,33 @@ type Dialer interface {
 // Relay owns the listener for one intercepted connection.
 type Relay struct {
 	ln     net.Listener
+	udp    *net.UDPConn // shares the TCP port; packets → UDPUpstream dialer
 	port   uint16
 	target mapper.Target
 	d      Dialer
+	ud     UDPDialer
 	log    *slog.Logger
 	m      *mapper.Mapper
 
-	closeOnce sync.Once
-	done      chan struct{}
+	upMu       sync.Mutex
+	upstreams  map[string]*udpUpstream
+	closeOnce  sync.Once
+	done       chan struct{}
+}
+
+// UDPDialer is the optional UDP relay interface a dialer may implement
+// (dialer.Dialer does when the protocol supports UDP).
+type UDPDialer interface {
+	// DialUDP returns a per-target relay: Write sends one datagram toward
+	// the target, Read returns one datagram from it.
+	DialUDP(host string, port uint16) (net.Conn, error)
+}
+
+// udpUpstream is one proxied UDP session toward a single target.
+type udpUpstream struct {
+	conn      net.Conn // Write/Read carry datagrams through the proxy
+	lastChild *net.UDPAddr
+	log       *slog.Logger
 }
 
 // New starts a listener for exactly one original target.
@@ -47,14 +66,24 @@ func New(d Dialer, m *mapper.Mapper, target mapper.Target, log *slog.Logger) (*R
 		return nil, fmt.Errorf("relay listen: %w", err)
 	}
 	addr := ln.Addr().(*net.TCPAddr)
+	// Bind the UDP socket on the SAME port: TCP and UDP namespaces are
+	// independent, so one port serves both the stream relay and the
+	// datagram relay (the tracer rewrites connect() and sendto() alike).
+	udp, uerr := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: addr.Port})
 	r := &Relay{
-		ln:     ln,
-		port:   uint16(addr.Port),
-		target: target,
-		d:      d,
-		log:    log,
-		m:      m,
-		done:   make(chan struct{}),
+		ln:        ln,
+		udp:       udp,
+		port:      uint16(addr.Port),
+		target:    target,
+		d:         d,
+		log:       log,
+		m:         m,
+		upstreams: map[string]*udpUpstream{},
+		done:      make(chan struct{}),
+	}
+	if ud, ok := d.(UDPDialer); ok && uerr == nil {
+		r.ud = ud
+		go r.serveUDP()
 	}
 	m.Put(r.port, target)
 	go r.serve()
@@ -68,9 +97,81 @@ func (r *Relay) Port() uint16 { return r.port }
 func (r *Relay) Close() {
 	r.closeOnce.Do(func() {
 		r.ln.Close()
+		if r.udp != nil {
+			r.udp.Close()
+		}
+		r.upMu.Lock()
+		for _, u := range r.upstreams {
+			u.conn.Close()
+		}
+		r.upstreams = map[string]*udpUpstream{}
+		r.upMu.Unlock()
 		r.m.Delete(r.port)
 		close(r.done)
 	})
+}
+
+// serveUDP forwards child datagrams through the proxy and relays replies
+// back to the child's most recent source address.
+func (r *Relay) serveUDP() {
+	buf := make([]byte, 65535)
+	for {
+		n, from, err := r.udp.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		up := r.upstream(from)
+		if up == nil {
+			continue
+		}
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+		if _, err := up.conn.Write(pkt); err != nil {
+			r.log.Debug("udp upstream write", "err", err)
+		}
+	}
+}
+
+// upstream returns the proxied UDP session for the relay's target,
+// creating (and replying-from) it lazily per child source.
+func (r *Relay) upstream(from *net.UDPAddr) *udpUpstream {
+	key := r.target.Host + ":" + fmt.Sprint(r.target.Port)
+	r.upMu.Lock()
+	defer r.upMu.Unlock()
+	up, ok := r.upstreams[key]
+	if ok {
+		up.lastChild = from
+		return up
+	}
+	if r.ud == nil {
+		return nil
+	}
+	conn, err := r.ud.DialUDP(r.target.Host, r.target.Port)
+	if err != nil {
+		r.log.Warn("udp upstream dial failed", "target", key, "err", err)
+		return nil
+	}
+	up = &udpUpstream{conn: conn, lastChild: from, log: r.log}
+	r.upstreams[key] = up
+	go r.pump(up)
+	return up
+}
+
+// pump forwards datagrams from the proxied session back to the child.
+func (r *Relay) pump(up *udpUpstream) {
+	buf := make([]byte, 65535)
+	for {
+		n, err := up.conn.Read(buf)
+		if err != nil {
+			return
+		}
+		if up.lastChild == nil {
+			continue
+		}
+		if _, err := r.udp.WriteToUDP(buf[:n], up.lastChild); err != nil {
+			return
+		}
+	}
 }
 
 // serve accepts connections until Close. The child reconnecting the same

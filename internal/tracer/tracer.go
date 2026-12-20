@@ -51,6 +51,8 @@ type Tracer struct {
 	live   map[int]bool
 	mu     sync.Mutex
 	relays []*relay.Relay
+	// relaysByTarget reuses one relay (and its UDP session) per target.
+	relaysByTarget map[mapper.Target]*relay.Relay
 }
 
 // Dialer is the subset of dialer.Dialer the tracer needs (avoids an import
@@ -70,13 +72,14 @@ type Options struct {
 // NOT started yet; Run() starts it and fills the pid.
 func New(cmd *exec.Cmd, opts Options) *Tracer {
 	return &Tracer{
-		cmd:      cmd,
-		log:      opts.Log,
-		m:        mapper.New(),
-		bypass:   opts.Bypass,
-		d:        opts.Dialer,
-		seenExec: map[int]bool{},
-		live:     map[int]bool{},
+		cmd:            cmd,
+		log:            opts.Log,
+		m:              mapper.New(),
+		bypass:         opts.Bypass,
+		d:              opts.Dialer,
+		seenExec:       map[int]bool{},
+		live:           map[int]bool{},
+		relaysByTarget: map[mapper.Target]*relay.Relay{},
 	}
 }
 
@@ -255,21 +258,23 @@ func (t *Tracer) closeRelays() {
 	t.relays = nil
 }
 
-// addRelay registers a relay for teardown.
-func (t *Tracer) addRelay(r *relay.Relay) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.relays = append(t.relays, r)
+// rewriteConnect is invoked at syscall-enter: rewrite connect(), sendto()
+// and sendmsg() destinations toward the local relay. connect() rewrites the
+// sockaddr at Rsi/Rdx; sendto at R8/R9; sendmsg dereferences the msghdr.
+func (t *Tracer) rewriteConnect(pid int, regs *unix.PtraceRegs) {
+	switch regs.Orig_rax {
+	case unix.SYS_CONNECT:
+		t.rewriteSockaddrArg(pid, uintptr(regs.Rsi), regs.Rdx)
+	case unix.SYS_SENDTO:
+		t.rewriteSockaddrArg(pid, uintptr(regs.R8), regs.R9)
+	case unix.SYS_SENDMSG:
+		t.rewriteSendmsg(pid, uintptr(regs.Rsi))
+	}
 }
 
-// rewriteConnect is invoked at connect() syscall-enter: read the sockaddr,
-// maybe create a relay, and rewrite the sockaddr in the child's memory.
-func (t *Tracer) rewriteConnect(pid int, regs *unix.PtraceRegs) {
-	if regs.Orig_rax != unix.SYS_CONNECT {
-		return
-	}
-	sockaddrPtr := uintptr(regs.Rsi)
-	addrlen := regs.Rdx
+// rewriteSockaddrArg inspects a (sockaddr*, addrlen) argument pair and
+// rewrites it when the target should be proxied.
+func (t *Tracer) rewriteSockaddrArg(pid int, sockaddrPtr uintptr, addrlen uint64) {
 	if addrlen < 16 {
 		return
 	}
@@ -280,16 +285,47 @@ func (t *Tracer) rewriteConnect(pid int, regs *unix.PtraceRegs) {
 	if t.bypass != nil && t.bypass(host, port) {
 		return
 	}
-	r, err := relay.New(t.d, t.m, mapper.Target{Host: host, Port: port}, t.log)
+	r, err := t.relayForTarget(mapper.Target{Host: host, Port: port})
 	if err != nil {
 		t.log.Warn("relay create failed", "err", err)
 		return
 	}
-	t.addRelay(r)
 	if err := writeSockaddr(pid, sockaddrPtr, family, r.Port()); err != nil {
-		r.Close()
 		t.log.Warn("sockaddr rewrite failed", "err", err)
 	}
+}
+
+// rewriteSendmsg rewrites the destination sockaddr pointed to by the
+// msghdr's msg_name field (DNS resolvers and QUIC stacks use sendmsg).
+func (t *Tracer) rewriteSendmsg(pid int, msghdrPtr uintptr) {
+	// struct msghdr (linux/amd64): msg_name (8), msg_namelen (4), pad (4).
+	buf := make([]byte, 16)
+	if _, err := unix.PtracePeekData(pid, msghdrPtr, buf); err != nil {
+		return
+	}
+	namePtr := binary.LittleEndian.Uint64(buf[0:8])
+	nameLen := binary.LittleEndian.Uint32(buf[8:12])
+	if namePtr == 0 || nameLen < 16 {
+		return
+	}
+	t.rewriteSockaddrArg(pid, uintptr(namePtr), uint64(nameLen))
+}
+
+// relayForTarget returns a (possibly reused) relay for a target; reusing a
+// relay keeps the UDP session and its mapping alive across syscalls.
+func (t *Tracer) relayForTarget(target mapper.Target) (*relay.Relay, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r, ok := t.relaysByTarget[target]; ok {
+		return r, nil
+	}
+	r, err := relay.New(t.d, t.m, target, t.log)
+	if err != nil {
+		return nil, err
+	}
+	t.relays = append(t.relays, r)
+	t.relaysByTarget[target] = r
+	return r, nil
 }
 
 // readSockaddr pulls a sockaddr_in/in6 out of the child's memory.

@@ -195,3 +195,110 @@ func canPtrace() bool {
 	_, err := cmd.Process.Wait()
 	return err == nil
 }
+
+// fakeUDPUpstream marks one proxied datagram and echoes it back.
+type fakeUDPDialer struct{ saw chan string }
+
+func (d *fakeUDPDialer) DialContext(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
+	return d.dialUDP(host, port)
+}
+
+func (d *fakeUDPDialer) DialUDP(host string, port uint16) (net.Conn, error) {
+	return d.dialUDP(host, port)
+}
+
+func (d *fakeUDPDialer) dialUDP(host string, port uint16) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		buf := make([]byte, 2048)
+		n, _ := c2.Read(buf)
+		select {
+		case d.saw <- fmt.Sprintf("%s:%d", host, port):
+		default:
+		}
+		c2.Write([]byte("UDP-OK:" + string(buf[:n])))
+	}()
+	return c1, nil
+}
+
+// udpChildSource dials a UDP socket to TEST-NET-3 (rewritten by the tracer)
+// and prints what comes back.
+const udpChildSource = `package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"time"
+)
+
+func main() {
+	c, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 7), Port: 9999})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "dial:", err)
+		os.Exit(1)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := c.Write([]byte("query-payload")); err != nil {
+		fmt.Fprintln(os.Stderr, "write:", err)
+		os.Exit(1)
+	}
+	buf := make([]byte, 512)
+	n, _ := c.Read(buf)
+	fmt.Printf("child udp read: %s\n", string(buf[:n]))
+}
+`
+
+func buildChildSource(t *testing.T, src string) string {
+	t.Helper()
+	dir := t.TempDir()
+	f := filepath.Join(dir, "child.go")
+	if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "child")
+	out, err := exec.Command("go", "build", "-o", bin, f).CombinedOutput()
+	if err != nil {
+		t.Fatalf("build child: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// TestTracerRewritesUDP is the end-to-end UDP test: the child's connected
+// UDP socket is rewritten at connect(), datagrams flow through the relay's
+// UDP socket and the proxied UDP path, and the reply comes back.
+func TestTracerRewritesUDP(t *testing.T) {
+	if !canPtrace() {
+		t.Skip("ptrace unavailable")
+	}
+	bin := buildChildSource(t, udpChildSource)
+	saw := make(chan string, 4)
+	cmd := Command(bin)
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tr := New(cmd, Options{Dialer: &fakeUDPDialer{saw: saw}, Log: log})
+	done := make(chan error, 1)
+	go func() { done <- tr.Run() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("tracer run: %v (child output: %s)", err, out.String())
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("tracer did not finish")
+	}
+	if !strings.Contains(out.String(), "child udp read: UDP-OK:query-payload") {
+		t.Errorf("child did not receive the proxied UDP reply; output: %q", out.String())
+	}
+	select {
+	case target := <-saw:
+		if target != "203.0.113.7:9999" {
+			t.Errorf("proxy saw %q, want 203.0.113.7:9999", target)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fake UDP upstream never saw the datagram")
+	}
+}

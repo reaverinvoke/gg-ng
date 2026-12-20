@@ -254,18 +254,35 @@ func (d *socks5Dialer) DialUDP(host string, port uint16) (net.Conn, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &socks5UDPConn{udp: uc, tcp: conn}, nil
+	return &socks5UDPConn{udp: uc, tcp: conn, target: host, tport: port}, nil
 }
 
 // socks5UDPConn couples the UDP relay socket with the TCP control channel:
 // closing the TCP stream tears the association down server-side (RFC 1928).
+// Datagrams carry the RFC 1928 UDP relay header.
 type socks5UDPConn struct {
-	udp *net.UDPConn
-	tcp net.Conn
+	udp    *net.UDPConn
+	tcp    net.Conn
+	target string
+	tport  uint16
 }
 
-func (c *socks5UDPConn) Read(b []byte) (int, error)  { return c.udp.Read(b) }
-func (c *socks5UDPConn) Write(b []byte) (int, error) { return c.udp.Write(b) }
+func (c *socks5UDPConn) Read(b []byte) (int, error) {
+	pkt := make([]byte, 65535)
+	n, err := c.udp.Read(pkt)
+	if err != nil {
+		return 0, err
+	}
+	data, err := socks5StripUDPFrame(pkt[:n])
+	if err != nil {
+		return 0, err
+	}
+	return copy(b, data), nil
+}
+
+func (c *socks5UDPConn) Write(b []byte) (int, error) {
+	return c.udp.Write(socks5FixUDPFrame(c.target, c.tport, b))
+}
 func (c *socks5UDPConn) Close() error {
 	c.udp.Close()
 	return c.tcp.Close()

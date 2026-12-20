@@ -135,9 +135,6 @@ func (d *ssAEADDialer) DialContext(ctx context.Context, network, host string, po
 }
 
 func (d *ssAEADDialer) SupportsUDP() bool { return true }
-func (d *ssAEADDialer) DialUDP(host string, port uint16) (net.Conn, error) {
-	return nil, errors.New("ss UDP over the TCP relay not implemented")
-}
 
 // newAEAD builds the AEAD cipher for a method name.
 func newAEAD(method string, key []byte) (cipher.AEAD, error) {

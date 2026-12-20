@@ -121,14 +121,6 @@ func (d *vmessDialer) DialContext(ctx context.Context, network, host string, por
 	return d.dial(ctx, 0x01, host, port)
 }
 
-// DialUDP opens a VMess UDP-over-stream session (command 0x02): datagrams
-// are framed as chunks carrying [port][atyp][addr][payload].
-func (d *vmessDialer) DialUDP(host string, port uint16) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return d.dial(ctx, 0x02, host, port)
-}
-
 func (d *vmessDialer) SupportsUDP() bool { return true }
 
 // dial runs the full VMess request/response handshake and returns the
@@ -519,16 +511,6 @@ func (c *vmessPlainConn) RemoteAddr() net.Addr               { return c.conn.Rem
 func (c *vmessPlainConn) SetDeadline(t time.Time) error      { return c.conn.SetDeadline(t) }
 func (c *vmessPlainConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
 func (c *vmessPlainConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
-
-// vmessUDPConn adapts one VMess UDP session (command 0x02) onto the data
-// stream: each datagram is one chunk payload [port][atyp][addr][data].
-type vmessUDPConn struct {
-	*vmessConn
-}
-
-func (c vmessUDPConn) Write(b []byte) (int, error) {
-	return c.vmessConn.Write(b)
-}
 
 // ensure the tls import stays for future reality integration in dialTLS.
 var _ = tls.VersionTLS12

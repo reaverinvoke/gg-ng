@@ -51,11 +51,6 @@ func (d *trojanDialer) DialContext(ctx context.Context, network, host string, po
 	return conn, nil
 }
 
-func (d *trojanDialer) SupportsUDP() bool { return false }
-func (d *trojanDialer) DialUDP(host string, port uint16) (net.Conn, error) {
-	return nil, errors.New("trojan UDP relay not supported")
-}
-
 // vlessDialer implements the VLESS protocol header:
 //
 //	version(1) UUID(16) addons-len(1) [addons] command(1) port(2) addr-type(1)
