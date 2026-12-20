@@ -38,6 +38,14 @@ func Dial(ctx context.Context, n *link.Node) (net.Conn, error) {
 		if !n.TLS {
 			return raw, nil
 		}
+		if n.Reality {
+			rc, err := realityDial(ctx, raw, n)
+			if err != nil {
+				raw.Close()
+				return nil, err
+			}
+			return rc, nil
+		}
 		tc, err := tlsWrap(ctx, raw, n)
 		if err != nil {
 			raw.Close()
