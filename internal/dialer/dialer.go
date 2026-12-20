@@ -40,6 +40,8 @@ func New(n *link.Node) (Dialer, error) {
 		return &trojanDialer{node: n}, nil
 	case link.VLESS:
 		return &vlessDialer{node: n}, nil
+	case link.VMess:
+		return newVMessDialer(n)
 	}
 	return nil, fmt.Errorf("protocol %q: no dialer", n.Protocol)
 }

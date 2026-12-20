@@ -1,6 +1,7 @@
 package link
 
 import (
+	"encoding/base64"
 	"net/url"
 	"strings"
 	"testing"
@@ -205,3 +206,51 @@ func TestB64Flexible(t *testing.T) {
 }
 
 var _ = url.QueryEscape
+
+func TestParseVMess(t *testing.T) {
+	// v2rayN style base64 JSON link, alterID=0 (AEAD), ws transport.
+	obj := `{"v":"2","ps":"测试节点","add":"vm.example.com","port":"443","id":"b831381d-6324-4d53-ad4f-8cda48b30811","aid":"0","scy":"auto","net":"ws","type":"none","host":"cdn.example.com","path":"/wspath","tls":"tls","sni":"vm.example.com","fp":"chrome"}`
+	link := "vmess://" + base64.StdEncoding.EncodeToString([]byte(obj))
+	n, err := Parse(link)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if n.Protocol != VMess {
+		t.Errorf("protocol = %s", n.Protocol)
+	}
+	if n.Host != "vm.example.com" || n.Port != 443 {
+		t.Errorf("addr = %s:%d", n.Host, n.Port)
+	}
+	if n.User != "b831381d-6324-4d53-ad4f-8cda48b30811" {
+		t.Errorf("uuid = %s", n.User)
+	}
+	if n.AlterID != 0 {
+		t.Errorf("alterID = %d", n.AlterID)
+	}
+	if !n.TLS || n.SNI != "vm.example.com" || n.FP != "chrome" {
+		t.Errorf("tls=%v sni=%s fp=%s", n.TLS, n.SNI, n.FP)
+	}
+	if n.Network != "ws" || n.Path != "/wspath" || n.HostHeader != "cdn.example.com" {
+		t.Errorf("net=%s path=%s host=%s", n.Network, n.Path, n.HostHeader)
+	}
+	// Round trip through String() must produce a node equivalent.
+	n2, err := Parse(n.String())
+	if err != nil {
+		t.Fatalf("re-parse String(): %v", err)
+	}
+	if n2.Host != n.Host || n2.Port != n.Port || n2.User != n.User || n2.AlterID != n.AlterID || n2.Network != n.Network {
+		t.Errorf("round trip mismatch: %+v vs %+v", n2, n)
+	}
+	// Non-AEAD alterID links parse but must be rejected by the dialer later.
+	obj3 := `{"v":"2","ps":"","add":"h","port":80,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","aid":7,"scy":"auto","net":"tcp"}`
+	n3, err := Parse("vmess://" + base64.StdEncoding.EncodeToString([]byte(obj3)))
+	if err != nil {
+		t.Fatalf("parse aid=7: %v", err)
+	}
+	if n3.AlterID != 7 {
+		t.Errorf("alterID = %d", n3.AlterID)
+	}
+	if _, err := Parse("vmess://!!!not-base64!!!"); err == nil {
+		t.Error("expected error for invalid vmess payload")
+	}
+}

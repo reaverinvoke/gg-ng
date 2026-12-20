@@ -160,10 +160,20 @@ func newAEAD(method string, key []byte) (cipher.AEAD, error) {
 	return nil, fmt.Errorf("ss: not an AEAD method: %q", method)
 }
 
+// aeadNonce builds the SIP004 nonce for AEAD operation i: a 12-byte
+// big-endian counter (bytes 4..12), incremented once per AEAD operation
+// (length blocks and payload blocks each consume one operation number).
+func aeadNonce(i uint64) []byte {
+	var n [12]byte
+	binary.BigEndian.PutUint64(n[4:], i)
+	return n[:]
+}
+
 // ssAEADReader decrypts [len][tag][payload][tag] blocks.
 type ssAEADReader struct {
 	conn net.Conn
 	aead cipher.AEAD
+	n    uint64 // next AEAD operation number (own direction counter)
 	buf  []byte // undecrypted payload already read
 	off  int
 }
@@ -175,15 +185,15 @@ func (r *ssAEADReader) Read(p []byte) (int, error) {
 		r.off += n
 		return n, nil
 	}
-	var nonce [12]byte // big-endian incremental counter in the last 2 bytes
 	head := make([]byte, 2+r.aead.Overhead())
 	if _, err := io.ReadFull(r.conn, head); err != nil {
 		return 0, err
 	}
-	plain, err := r.aead.Open(nil, nonce[:], head, nil)
+	plain, err := r.aead.Open(nil, aeadNonce(r.n), head, nil)
 	if err != nil {
 		return 0, fmt.Errorf("ss decrypt length: %w", err)
 	}
+	r.n++
 	if len(plain) != 2 {
 		return 0, errors.New("ss: bad length block")
 	}
@@ -195,11 +205,11 @@ func (r *ssAEADReader) Read(p []byte) (int, error) {
 	if _, err := io.ReadFull(r.conn, block); err != nil {
 		return 0, err
 	}
-	binary.BigEndian.PutUint16(nonce[10:], 1) // second nonce of the stream
-	payload, err := r.aead.Open(nil, nonce[:], block, nil)
+	payload, err := r.aead.Open(nil, aeadNonce(r.n), block, nil)
 	if err != nil {
 		return 0, fmt.Errorf("ss decrypt payload: %w", err)
 	}
+	r.n++
 	r.buf = payload
 	r.off = copy(p, payload)
 	return r.off, nil
@@ -210,40 +220,55 @@ type ssAEADWriter struct {
 	conn  net.Conn
 	aead  cipher.AEAD
 	first []byte // pending target address for the first block
-	n     uint16 // block counter for nonces
+	n     uint64 // next AEAD operation number (own direction counter)
 }
 
-// Write encrypts p into one block (target address piggybacks on block 0).
+// ssMaxChunk is the SIP004 payload cap per chunk (2^14-1).
+const ssMaxChunk = 0x3FFF
+
+// Write encrypts p into one or more [len][tag][payload][tag] blocks
+// (target address piggybacks on block 0; writes larger than the SIP004
+// chunk cap are split transparently).
 func (w *ssAEADWriter) Write(p []byte) (int, error) {
-	payload := p
-	if w.first != nil {
-		payload = append(w.first, p...)
-		w.first = nil
-	}
-	if len(payload) == 0 {
-		// First call with empty payload still flushes the address block.
-		if len(p) == 0 && w.first == nil {
-			return 0, nil
+	total := len(p)
+	for {
+		payload := p
+		if w.first != nil {
+			payload = append(w.first, p...)
+			w.first = nil
 		}
+		if len(payload) == 0 {
+			return total, nil
+		}
+		if len(payload) > ssMaxChunk {
+			// Split: seal only the first ssMaxChunk bytes this round.
+			if err := w.sealChunk(payload[:ssMaxChunk]); err != nil {
+				return 0, err
+			}
+			p = p[ssMaxChunk:]
+			continue
+		}
+		if err := w.sealChunk(payload); err != nil {
+			return 0, err
+		}
+		return total, nil
 	}
-	if len(payload) == 0 {
-		return 0, nil
-	}
-	var nonce [12]byte
-	binary.BigEndian.PutUint16(nonce[10:], w.n)
-	w.n++
+}
+
+// sealChunk emits one length block + one payload block for payload.
+func (w *ssAEADWriter) sealChunk(payload []byte) error {
 	lenPlain := []byte{byte(len(payload) >> 8), byte(len(payload))}
-	lenBlock := w.aead.Seal(nil, nonce[:], lenPlain, nil)
+	lenBlock := w.aead.Seal(nil, aeadNonce(w.n), lenPlain, nil)
 	if _, err := w.conn.Write(lenBlock); err != nil {
-		return 0, err
+		return err
 	}
-	binary.BigEndian.PutUint16(nonce[10:], w.n)
 	w.n++
-	dataBlock := w.aead.Seal(nil, nonce[:], payload, nil)
+	dataBlock := w.aead.Seal(nil, aeadNonce(w.n), payload, nil)
 	if _, err := w.conn.Write(dataBlock); err != nil {
-		return 0, err
+		return err
 	}
-	return len(p), nil
+	w.n++
+	return nil
 }
 
 // ssConn adapts the AEAD reader/writer pair onto the raw connection.

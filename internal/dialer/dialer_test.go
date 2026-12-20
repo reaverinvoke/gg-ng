@@ -514,13 +514,13 @@ func TestShadowsocksAEADHandshake(t *testing.T) {
 		if err != nil {
 			return
 		}
-		// first block: target address
-		nonce := make([]byte, 12)
+		// first block: target address (SIP004 nonces: full BE counter,
+		// one operation number per AEAD call)
 		head := make([]byte, 2+aead.Overhead())
 		if _, err := io.ReadFull(c, head); err != nil {
 			return
 		}
-		plainHead, err := aead.Open(nil, nonce, head, nil)
+		plainHead, err := aead.Open(nil, aeadNonce(0), head, nil)
 		if err != nil {
 			return
 		}
@@ -529,8 +529,7 @@ func TestShadowsocksAEADHandshake(t *testing.T) {
 		if _, err := io.ReadFull(c, block); err != nil {
 			return
 		}
-		binary.BigEndian.PutUint16(nonce[10:], 1)
-		plain, err := aead.Open(nil, nonce, block, nil)
+		plain, err := aead.Open(nil, aeadNonce(1), block, nil)
 		if err != nil {
 			return
 		}
@@ -538,17 +537,56 @@ func TestShadowsocksAEADHandshake(t *testing.T) {
 		if plain[0] != 0x03 || string(plain[2:2+int(plain[1])]) != "example.org" {
 			return
 		}
-		// echo back with our own salt
+		// echo back with our own salt, in several blocks so the
+		// multi-chunk path is exercised in both directions
 		salt2 := make([]byte, ssSaltLen(method))
 		rand.Read(salt2)
 		aead2, _ := newAEAD(method, hkdfSHA1(key, salt2, ssKeyLen(method)))
 		c.Write(salt2)
-		binary.BigEndian.PutUint16(nonce[10:], 0)
-		enc := aead2.Seal(nil, nonce, []byte{0, byte(len(echoPayload))}, nil)
-		c.Write(enc)
-		binary.BigEndian.PutUint16(nonce[10:], 1)
-		enc2 := aead2.Seal(nil, nonce, []byte(echoPayload), nil)
-		c.Write(enc2)
+		totalIn := 50000
+		var got []byte
+		i := uint64(2) // addr block consumed operations 0 and 1
+		for len(got) < totalIn {
+			lh := make([]byte, 2+aead.Overhead())
+			if _, err := io.ReadFull(c, lh); err != nil {
+				return
+			}
+			lp, err := aead.Open(nil, aeadNonce(i), lh, nil)
+			if err != nil {
+				return
+			}
+			i++
+			if len(lp) != 2 {
+				return
+			}
+			sz := int(binary.BigEndian.Uint16(lp))
+			pb := make([]byte, sz+aead.Overhead())
+			if _, err := io.ReadFull(c, pb); err != nil {
+				return
+			}
+			pp, err := aead.Open(nil, aeadNonce(i), pb, nil)
+			if err != nil {
+				return
+			}
+			i++
+			got = append(got, pp...)
+		}
+		if len(got) != totalIn {
+			return
+		}
+		n2 := uint64(0)
+		for off := 0; off < len(got); off += 12500 {
+			end := off + 12500
+			if end > len(got) {
+				end = len(got)
+			}
+			enc := aead2.Seal(nil, aeadNonce(n2), []byte{byte((end - off) >> 8), byte(end - off)}, nil)
+			c.Write(enc)
+			n2++
+			enc2 := aead2.Seal(nil, aeadNonce(n2), got[off:end], nil)
+			c.Write(enc2)
+			n2++
+		}
 	}()
 
 	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
@@ -559,19 +597,31 @@ func TestShadowsocksAEADHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	conn, err := d.DialContext(ctx, "tcp", "example.org", 80)
 	if err != nil {
 		t.Fatalf("DialContext: %v", err)
 	}
 	defer conn.Close()
-	buf := make([]byte, len(echoPayload))
+	// Send 50KB in two 25KB writes: exercises the chunk-splitting path
+	// (25KB > the 0x3FFF SIP004 cap) and multi-block nonce counters.
+	payload := make([]byte, 50000)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	if _, err := conn.Write(payload[:25000]); err != nil {
+		t.Fatalf("write 1: %v", err)
+	}
+	if _, err := conn.Write(payload[25000:]); err != nil {
+		t.Fatalf("write 2: %v", err)
+	}
+	buf := make([]byte, len(payload))
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		t.Fatalf("read echo: %v", err)
 	}
-	if string(buf) != echoPayload {
-		t.Errorf("echo = %q", buf)
+	if !bytesEqual(buf, payload) {
+		t.Errorf("echo mismatch after %d bytes", len(buf))
 	}
 }
 

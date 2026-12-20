@@ -12,6 +12,7 @@ package link
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -26,6 +27,7 @@ const (
 	Shadowsocks Protocol = "shadowsocks"
 	Trojan      Protocol = "trojan"
 	VLESS       Protocol = "vless"
+	VMess       Protocol = "vmess"
 	SOCKS5      Protocol = "socks5"
 	SOCKS4      Protocol = "socks4"
 	SOCKS4A     Protocol = "socks4a"
@@ -39,7 +41,7 @@ type Node struct {
 	Protocol Protocol
 	Host     string // host or IP, no port
 	Port     uint16
-	User     string // ss: cipher; trojan/vless/socks/http: username
+	User     string // ss: cipher; trojan/vless/socks/http: username; vmess: UUID
 	Password string // ss: password; trojan/vless/socks/http: password
 	// Shadowsocks plugin, SIP003 format: "obfs-local;obfs=http;obfs-host=example.com"
 	Plugin string
@@ -52,6 +54,15 @@ type Node struct {
 	Network    string // tcp, ws, grpc ("" means tcp)
 	Path       string // ws path or grpc service name
 	HostHeader string // ws/http host header override
+	// VMess specifics (AEAD authentication, alterID=0).
+	AlterID int
+	Cipher  string // payload security: "", auto, aes-128-gcm, chacha20-poly1305, none
+	// REALITY/uTLS specifics (vless/trojan over REALITY).
+	Reality bool   // security=reality
+	FP      string // uTLS client fingerprint (e.g. chrome)
+	PBK     string // REALITY server public key (base64)
+	SID     string // REALITY short ID
+	Spx     string // REALITY spiderX path
 }
 
 // HostPort returns "host:port" for dialing.
@@ -96,6 +107,34 @@ func (n *Node) String() string {
 			u.Fragment = n.Name
 		}
 		return u.String()
+	case VMess:
+		// Render back as the base64 JSON form (v2rayN convention).
+		obj := map[string]any{
+			"v":    "2",
+			"ps":   n.Name,
+			"add":  n.Host,
+			"port": n.Port,
+			"id":   n.User,
+			"aid":  n.AlterID,
+			"scy":  n.Cipher,
+			"net":  map[bool]string{true: n.Network, false: "tcp"}[n.Network != ""],
+		}
+		if n.Network == "ws" || n.Network == "grpc" {
+			obj["path"] = n.Path
+			obj["host"] = n.HostHeader
+		}
+		if n.TLS {
+			obj["tls"] = "tls"
+			obj["sni"] = n.SNI
+		}
+		if n.FP != "" {
+			obj["fp"] = n.FP
+		}
+		j, err := json.Marshal(obj)
+		if err != nil {
+			return ""
+		}
+		return "vmess://" + base64.StdEncoding.EncodeToString(j)
 	case SOCKS5, SOCKS4, SOCKS4A, HTTP:
 		u := url.URL{
 			Scheme: string(n.Protocol),
@@ -130,6 +169,8 @@ func Parse(raw string) (*Node, error) {
 		return parseTrojanVLESS(u, Trojan)
 	case "vless":
 		return parseTrojanVLESS(u, VLESS)
+	case "vmess":
+		return parseVMess(u, raw)
 	case "socks", "socks5", "socks5h":
 		return parseSOCKS(u, SOCKS5)
 	case "socks4":
@@ -243,6 +284,18 @@ func parseTrojanVLESS(u *url.URL, proto Protocol) (*Node, error) {
 	case "tls", "reality", "xtls":
 		n.TLS = true
 	}
+	if q.Get("security") == "reality" {
+		n.Reality = true
+		n.PBK = q.Get("pbk")
+		n.SID = q.Get("sid")
+		n.Spx = q.Get("spx")
+		if v := q.Get("fp"); v != "" {
+			n.FP = v
+		}
+	}
+	if v := q.Get("fp"); v != "" && n.FP == "" {
+		n.FP = v
+	}
 	if v := q.Get("sni"); v != "" {
 		n.SNI = v
 	} else if v := q.Get("peer"); v != "" {
@@ -332,6 +385,93 @@ func parseHTTP(u *url.URL) (*Node, error) {
 		n.SNI = v
 	}
 	return n, nil
+}
+
+// parseVMess parses vmess:// links. The dominant form is a base64-encoded
+// JSON object (v2rayN style): {v, ps, add, port, id, aid, scy, net, type,
+// host, path, tls, sni, alpn, fp}. AEAD authentication requires aid=0.
+func parseVMess(u *url.URL, raw string) (*Node, error) {
+	blob := raw
+	if i := strings.IndexAny(blob, "#"); i >= 0 {
+		blob = blob[:i]
+	}
+	blob = strings.TrimPrefix(blob, "vmess://")
+	dec, err := b64DecodeFlexible(blob)
+	if err != nil {
+		return nil, fmt.Errorf("vmess link: %w", err)
+	}
+	var obj struct {
+		V    string      `json:"v"`
+		PS   string      `json:"ps"`
+		Add  string      `json:"add"`
+		Port interface{} `json:"port"` // string or number in the wild
+		ID   string      `json:"id"`
+		Aid  interface{} `json:"aid"` // string or number
+		Scy  string      `json:"scy"`
+		Net  string      `json:"net"`
+		Host string      `json:"host"`
+		Path string      `json:"path"`
+		TLS  string      `json:"tls"`
+		SNI  string      `json:"sni"`
+		FP   string      `json:"fp"`
+		Type string      `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(dec), &obj); err != nil {
+		return nil, fmt.Errorf("vmess link: bad JSON: %w", err)
+	}
+	if obj.Add == "" || obj.ID == "" {
+		return nil, errors.New("vmess link: missing add or id")
+	}
+	port, err := parsePort(toStr(obj.Port))
+	if err != nil {
+		return nil, fmt.Errorf("vmess link: %w", err)
+	}
+	n := &Node{
+		Protocol: VMess,
+		Name:     obj.PS,
+		Host:     obj.Add,
+		Port:     port,
+		User:     obj.ID,
+		Cipher:   obj.Scy,
+		Network:  obj.Net,
+		FP:       obj.FP,
+	}
+	if aid, err := strconv.Atoi(toStr(obj.Aid)); err == nil {
+		n.AlterID = aid
+	}
+	switch obj.Net {
+	case "ws":
+		n.Path = obj.Path
+		n.HostHeader = obj.Host
+	case "grpc":
+		n.Path = obj.Path // service name
+		n.HostHeader = obj.Host
+	case "tcp", "": // type header (http obfs) is not a transport we dial
+	default:
+		return nil, fmt.Errorf("vmess link: unsupported network %q", obj.Net)
+	}
+	if obj.TLS == "tls" {
+		n.TLS = true
+	}
+	if obj.SNI != "" {
+		n.SNI = obj.SNI
+	} else if obj.Host != "" && obj.TLS == "tls" && obj.Net == "ws" {
+		n.SNI = obj.Host
+	}
+	return n, nil
+}
+
+// toStr renders a JSON value that may be a string or a number.
+func toStr(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	case json.Number:
+		return string(t)
+	}
+	return ""
 }
 
 // unescapeFragment returns the decoded #name of a link.
