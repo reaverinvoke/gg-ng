@@ -24,12 +24,12 @@ func newShadowsocksDialer(n *link.Node) (Dialer, error) {
 	switch method {
 	case "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
 		"xchacha20-ietf-poly1305":
-		return &ssAEADDialer{node: n}, nil
+		return &ssAEADDialer{node: n, runner: newPluginRunner(n)}, nil
 	case "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
 		return newSS2022Dialer(n)
 	case "rc4-md5", "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
 		"chacha20", "chacha20-ietf", "bf-cfb", "cast5-cfb", "des-cfb":
-		return &ssStreamDialer{node: n}, nil
+		return &ssStreamDialer{node: n, runner: newPluginRunner(n)}, nil
 	case "":
 		return nil, errors.New("ss: missing cipher method")
 	default:
@@ -86,15 +86,13 @@ func hkdfSHA1(key, salt []byte, outLen int) []byte {
 //
 //	salt | [len-block][tag] [payload-block][tag] ...
 type ssAEADDialer struct {
-	node *link.Node
+	node   *link.Node
+	runner *pluginRunner
 }
 
 // DialContext connects and wraps the stream in the AEAD codec.
 func (d *ssAEADDialer) DialContext(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
-	raw, err := func() (net.Conn, error) {
-		var nd net.Dialer
-		return nd.DialContext(ctx, "tcp", d.node.HostPort())
-	}()
+	raw, err := dialBase(ctx, d.node, d.runner)
 	if err != nil {
 		return nil, fmt.Errorf("ss connect proxy: %w", err)
 	}
@@ -306,15 +304,13 @@ func ssEncodeAddress(host string, port uint16) []byte {
 //
 //	iv | encrypted(address | data...)
 type ssStreamDialer struct {
-	node *link.Node
+	node   *link.Node
+	runner *pluginRunner
 }
 
 // DialContext connects and wraps the stream cipher codec.
 func (d *ssStreamDialer) DialContext(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
-	raw, err := func() (net.Conn, error) {
-		var nd net.Dialer
-		return nd.DialContext(ctx, "tcp", d.node.HostPort())
-	}()
+	raw, err := dialBase(ctx, d.node, d.runner)
 	if err != nil {
 		return nil, fmt.Errorf("ss connect proxy: %w", err)
 	}

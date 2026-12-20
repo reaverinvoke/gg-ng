@@ -83,9 +83,10 @@ const ss2022MaxChunk = 0xFFFF
 
 // ss2022Dialer speaks the 2022 edition.
 type ss2022Dialer struct {
-	node *link.Node
-	psk  []byte
-	aead func(subkey []byte) (cipher.AEAD, error)
+	node   *link.Node
+	psk    []byte
+	runner *pluginRunner
+	aead   func(subkey []byte) (cipher.AEAD, error)
 }
 
 // newSS2022Dialer validates the node and decodes the PSK once.
@@ -94,7 +95,7 @@ func newSS2022Dialer(n *link.Node) (Dialer, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &ss2022Dialer{node: n, psk: psk}
+	d := &ss2022Dialer{node: n, psk: psk, runner: newPluginRunner(n)}
 	d.aead = func(subkey []byte) (cipher.AEAD, error) {
 		block, err := aes.NewCipher(subkey)
 		if err != nil {
@@ -145,8 +146,7 @@ func (w *ss2022Writer) writeStream(payload []byte) error {
 
 // DialContext performs the 2022 TCP request handshake.
 func (d *ss2022Dialer) DialContext(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
-	var nd net.Dialer
-	raw, err := nd.DialContext(ctx, "tcp", d.node.HostPort())
+	raw, err := dialBase(ctx, d.node, d.runner)
 	if err != nil {
 		return nil, fmt.Errorf("ss2022 connect proxy: %w", err)
 	}
