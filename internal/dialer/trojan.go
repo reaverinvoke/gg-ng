@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/gg-ng/gg-ng/internal/link"
+	"github.com/gg-ng/gg-ng/internal/transport"
 )
 
 // trojanDialer implements the Trojan-gfw protocol: TLS + a fixed header of
@@ -24,10 +25,8 @@ type trojanDialer struct {
 
 // DialContext writes the Trojan header and returns the tunneled stream.
 func (d *trojanDialer) DialContext(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
-	conn, err := dialTLS(ctx, func() (net.Conn, error) {
-		var nd net.Dialer
-		return nd.DialContext(ctx, "tcp", d.node.HostPort())
-	}, d.node)
+	// transport.Dial applies tcp/ws/grpc + TLS (incl. REALITY) per the node.
+	conn, err := transport.Dial(ctx, d.node)
 	if err != nil {
 		return nil, fmt.Errorf("trojan connect proxy: %w", err)
 	}
@@ -69,10 +68,8 @@ type vlessDialer struct {
 
 // DialContext writes the VLESS request header.
 func (d *vlessDialer) DialContext(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
-	conn, err := dialTLS(ctx, func() (net.Conn, error) {
-		var nd net.Dialer
-		return nd.DialContext(ctx, "tcp", d.node.HostPort())
-	}, d.node)
+	// transport.Dial applies tcp/ws/grpc + TLS (incl. REALITY) per the node.
+	conn, err := transport.Dial(ctx, d.node)
 	if err != nil {
 		return nil, fmt.Errorf("vless connect proxy: %w", err)
 	}

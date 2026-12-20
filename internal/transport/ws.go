@@ -38,18 +38,21 @@ func wsDial(ctx context.Context, n *link.Node) (net.Conn, error) {
 		}
 		raw = tc
 	}
-	if err := wsHandshake(raw, n); err != nil {
+	br, err := wsHandshake(raw, n)
+	if err != nil {
 		raw.Close()
 		return nil, err
 	}
-	return &wsConn{conn: raw, br: bufio.NewReader(raw)}, nil
+	// The handshake reader keeps any bytes buffered past the 101 response.
+	return &wsConn{conn: raw, br: br}, nil
 }
 
-// wsHandshake sends the upgrade request and validates the 101 response.
-func wsHandshake(conn net.Conn, n *link.Node) error {
+// wsHandshake sends the upgrade request and validates the 101 response,
+// returning the connection's buffered reader for subsequent frame reads.
+func wsHandshake(conn net.Conn, n *link.Node) (*bufio.Reader, error) {
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
-		return err
+		return nil, err
 	}
 	key := base64.StdEncoding.EncodeToString(keyBytes)
 	path := n.Path
@@ -73,22 +76,22 @@ func wsHandshake(conn net.Conn, n *link.Node) error {
 	b.WriteString("Sec-WebSocket-Version: 13\r\n")
 	b.WriteString("User-Agent: gg-ng\r\n\r\n")
 	if _, err := io.WriteString(conn, b.String()); err != nil {
-		return fmt.Errorf("ws upgrade write: %w", err)
+		return nil, fmt.Errorf("ws upgrade write: %w", err)
 	}
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: "GET", URL: &url.URL{Scheme: "http", Host: host}})
 	if err != nil {
-		return fmt.Errorf("ws upgrade read: %w", err)
+		return nil, fmt.Errorf("ws upgrade read: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		return fmt.Errorf("ws upgrade: HTTP %s", resp.Status)
+		return nil, fmt.Errorf("ws upgrade: HTTP %s", resp.Status)
 	}
 	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") &&
 		resp.Header.Get("Sec-WebSocket-Accept") == "" {
-		return errors.New("ws upgrade: no websocket confirmation")
+		return nil, errors.New("ws upgrade: no websocket confirmation")
 	}
-	return nil
+	return br, nil
 }
 
 // wsConn implements net.Conn over RFC 6455 binary frames.
