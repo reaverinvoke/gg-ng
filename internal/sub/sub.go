@@ -33,8 +33,25 @@ func Parse(payload []byte) ([]*link.Node, error) {
 			return nodes, nil
 		}
 	}
+	// 2b. Surge [Proxy] / Quantumult X [server_local] sections?
+	if strings.Contains(string(payload), "[Proxy]") {
+		if nodes, err := ParseSurge(payload); err == nil && len(nodes) > 0 {
+			return nodes, nil
+		}
+	}
+	if strings.Contains(string(payload), "[server_local]") {
+		if nodes, err := ParseQuantumultX(payload); err == nil && len(nodes) > 0 {
+			return nodes, nil
+		}
+	}
 	// 3. Whole-payload base64 (v2rayN convention)?
 	if dec, ok := tryDecodeBase64(string(payload)); ok {
+		// Legacy Quantumult KV form rides the same base64 convention.
+		if strings.Contains(dec, "vmess://") && strings.Contains(dec, "host=") {
+			if nodes, err := ParseQuantumult([]byte(dec)); err == nil && len(nodes) > 0 {
+				return nodes, nil
+			}
+		}
 		if nodes := parseLinkList(dec); len(nodes) > 0 {
 			return nodes, nil
 		}

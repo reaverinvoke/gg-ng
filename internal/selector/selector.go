@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"net"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/gg-ng/gg-ng/internal/dialer"
@@ -66,7 +65,9 @@ func Select(ctx context.Context, policy Policy, nodes []*link.Node) (*link.Node,
 	switch policy {
 	case Fastest:
 		return raceLatency(ctx, nodes)
-	default: // first, interactive (until the UI lands)
+	case Interactive:
+		return pickInteractive(ctx, nodes)
+	default: // first
 		return firstReachable(ctx, nodes)
 	}
 }
@@ -91,22 +92,7 @@ func firstReachable(ctx context.Context, nodes []*link.Node) (*link.Node, []Resu
 // This is the gg-ng racing improvement: a 50-node subscription is measured
 // in one round trip instead of 50 sequential dials.
 func raceLatency(ctx context.Context, nodes []*link.Node) (*link.Node, []Result, error) {
-	if len(nodes) == 0 {
-		return nil, nil, fmt.Errorf("no nodes to test")
-	}
-	results := make([]Result, len(nodes))
-	var wg sync.WaitGroup
-	for i, n := range nodes {
-		wg.Add(1)
-		go func(i int, n *link.Node) {
-			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			lat, err := probeTCP(pctx, n)
-			results[i] = Result{Node: n, Latency: lat, Err: err}
-		}(i, n)
-	}
-	wg.Wait()
+	results := raceAll(ctx, nodes)
 	ok := make([]Result, 0, len(results))
 	for _, r := range results {
 		if r.Err == nil {
