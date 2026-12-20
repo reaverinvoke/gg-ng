@@ -14,6 +14,25 @@ func seccompArch() (uint32, int, bool) {
 
 func auditArch() uint32 { return auditArchX8664 }
 
+// regArgs extracts the six syscall arguments from amd64 registers (the
+// fallback path when PTRACE_GET_SYSCALL_INFO is unavailable).
+func regArgs(regs *unix.PtraceRegs) [6]uint64 {
+	return [6]uint64{regs.Rdi, regs.Rsi, regs.Rdx, regs.R10, regs.R8, regs.R9}
+}
+
+// isSyscallEnter reports the x86-64 entry convention: Rax == -ENOSYS.
+func isSyscallEnter(regs *unix.PtraceRegs) bool {
+	return int64(regs.Rax) == -int64(unix.ENOSYS)
+}
+
+// fallbackNrArgs returns (nr, args, isEnter) from raw amd64 registers.
+func fallbackNrArgs(regs *unix.PtraceRegs) (int64, [6]uint64, bool) {
+	if !isSyscallEnter(regs) {
+		return 0, [6]uint64{}, false
+	}
+	return int64(regs.Orig_rax), regArgs(regs), true
+}
+
 // setSeccompRegs re-points the pending syscall at nr with three arguments.
 func setSeccompRegs(regs *unix.PtraceRegs, nr int64, a0, a1, a2 uintptr) {
 	regs.Orig_rax = uint64(nr)

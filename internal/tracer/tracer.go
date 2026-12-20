@@ -217,8 +217,10 @@ func (t *Tracer) traceLoop() error {
 			if nr, args, ok := syscallEnterInfo(wpid); ok {
 				t.handleSyscallEnter(wpid, nr, args)
 			} else if err := unix.PtraceGetRegs(wpid, &regs); err == nil {
-				if isSyscallEnter(&regs) {
-					t.handleSyscallEnter(wpid, int64(regs.Orig_rax), regArgs(&regs))
+				if nr, args, enter := fallbackNrArgs(&regs); enter {
+					_ = nr
+					_ = args
+					t.handleSyscallEnter(wpid, nr, args)
 				}
 			}
 			_ = resume(wpid, 0)
@@ -248,16 +250,6 @@ func (t *Tracer) traceLoop() error {
 // the x86-64 convention Rax == -ENOSYS at enter (the kernel stub writes it
 // before executing). This survives threads created mid-syscall, unlike
 // toggling per-tid state.
-func isSyscallEnter(regs *unix.PtraceRegs) bool {
-	return int64(regs.Rax) == -int64(unix.ENOSYS)
-}
-
-// regArgs extracts the six syscall arguments from amd64 registers (the
-// fallback path when PTRACE_GET_SYSCALL_INFO is unavailable).
-func regArgs(regs *unix.PtraceRegs) [6]uint64 {
-	return [6]uint64{regs.Rdi, regs.Rsi, regs.Rdx, regs.R10, regs.R8, regs.R9}
-}
-
 // ptraceSyscallInfo mirrors the kernel's struct ptrace_syscall_info
 // (PTRACE_GET_SYSCALL_INFO, op 0x420e).
 type ptraceSyscallInfo struct {
@@ -339,20 +331,6 @@ func (t *Tracer) closeRelays() {
 		r.Close()
 	}
 	t.relays = nil
-}
-
-// rewriteConnect is invoked at syscall-enter: rewrite connect(), sendto()
-// and sendmsg() destinations toward the local relay. connect() rewrites the
-// sockaddr at Rsi/Rdx; sendto at R8/R9; sendmsg dereferences the msghdr.
-func (t *Tracer) rewriteConnect(pid int, regs *unix.PtraceRegs) {
-	switch regs.Orig_rax {
-	case unix.SYS_CONNECT:
-		t.rewriteSockaddrArg(pid, uintptr(regs.Rsi), regs.Rdx)
-	case unix.SYS_SENDTO:
-		t.rewriteSockaddrArg(pid, uintptr(regs.R8), regs.R9)
-	case unix.SYS_SENDMSG:
-		t.rewriteSendmsg(pid, uintptr(regs.Rsi))
-	}
 }
 
 // rewriteSockaddrArg inspects a (sockaddr*, addrlen) argument pair and
