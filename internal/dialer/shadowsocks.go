@@ -25,6 +25,8 @@ func newShadowsocksDialer(n *link.Node) (Dialer, error) {
 	case "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
 		"xchacha20-ietf-poly1305":
 		return &ssAEADDialer{node: n}, nil
+	case "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
+		return newSS2022Dialer(n)
 	case "rc4-md5", "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
 		"chacha20", "chacha20-ietf", "bf-cfb", "cast5-cfb", "des-cfb":
 		return &ssStreamDialer{node: n}, nil

@@ -339,10 +339,10 @@ type vmessConn struct {
 	sentHeader bool
 	count      uint16
 	// response direction state
-	rbuf []byte
-	roff int
+	rbuf   []byte
+	roff   int
 	rcount uint16
-	reof bool
+	reof   bool
 }
 
 func (c *vmessConn) Read(p []byte) (int, error) {
