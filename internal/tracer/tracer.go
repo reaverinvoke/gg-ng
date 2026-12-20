@@ -183,13 +183,15 @@ func (t *Tracer) traceLoop() error {
 			_ = unix.PtraceSyscall(wpid, 0)
 		case sig == syscall.SIGTRAP|0x80: // syscall stop (TRACESYSGOOD)
 			started[wpid] = true
-			if err := unix.PtraceGetRegs(wpid, &regs); err == nil {
-				// Enter detection by register state (robust against threads
-				// cloned mid-syscall, where enter/exit toggling desyncs): on
-				// x86-64 a syscall-enter stop has Rax == -ENOSYS (the kernel
-				// hasn't executed the call yet).
+			// Preferred: PTRACE_GET_SYSCALL_INFO — arch-independent entry
+			// detection (works on 386/arm/riscv too). Falls back to the
+			// x86-64 Rax == -ENOSYS register convention when the kernel
+			// lacks the op (or the thread was cloned mid-syscall).
+			if nr, args, ok := syscallEnterInfo(wpid); ok {
+				t.handleSyscallEnter(wpid, nr, args)
+			} else if err := unix.PtraceGetRegs(wpid, &regs); err == nil {
 				if isSyscallEnter(&regs) {
-					t.rewriteConnect(wpid, &regs)
+					t.handleSyscallEnter(wpid, int64(regs.Orig_rax), regArgs(&regs))
 				}
 			}
 			_ = unix.PtraceSyscall(wpid, 0)
@@ -221,6 +223,60 @@ func (t *Tracer) traceLoop() error {
 // toggling per-tid state.
 func isSyscallEnter(regs *unix.PtraceRegs) bool {
 	return int64(regs.Rax) == -int64(unix.ENOSYS)
+}
+
+// regArgs extracts the six syscall arguments from amd64 registers (the
+// fallback path when PTRACE_GET_SYSCALL_INFO is unavailable).
+func regArgs(regs *unix.PtraceRegs) [6]uint64 {
+	return [6]uint64{regs.Rdi, regs.Rsi, regs.Rdx, regs.R10, regs.R8, regs.R9}
+}
+
+// ptraceSyscallInfo mirrors the kernel's struct ptrace_syscall_info
+// (PTRACE_GET_SYSCALL_INFO, op 0x420e).
+type ptraceSyscallInfo struct {
+	Op                 uint8
+	_                  [3]byte
+	Arch               uint32
+	InstructionPointer uint64
+	StackPointer       uint64
+	Nr                 uint64
+	Args               [6]uint64
+}
+
+const (
+	ptraceGetSyscallInfo = 0x420e
+	ptrSyscallInfoEntry  = 1
+)
+
+// syscallEnterInfo asks the kernel whether this stop is a syscall-entry and
+// returns the syscall number and arguments. ok=false means the kernel does
+// not support PTRACE_GET_SYSCALL_INFO (fall back to register heuristics).
+func syscallEnterInfo(pid int) (nr int64, args [6]uint64, ok bool) {
+	var info ptraceSyscallInfo
+	size := unsafe.Sizeof(info)
+	r1, _, errno := unix.Syscall6(unix.SYS_PTRACE, uintptr(ptraceGetSyscallInfo),
+		uintptr(pid), size, uintptr(unsafe.Pointer(&info)), 0, 0)
+	if errno != 0 || r1 < 24 {
+		return 0, args, false
+	}
+	if info.Op != ptrSyscallInfoEntry {
+		return 0, args, false
+	}
+	return int64(info.Nr), info.Args, true
+}
+
+// handleSyscallEnter dispatches the intercepted syscalls. The syscall
+// numbers come from unix.SYS_* (arch-correct), which is what makes this
+// portable beyond amd64.
+func (t *Tracer) handleSyscallEnter(pid int, nr int64, args [6]uint64) {
+	switch nr {
+	case int64(unix.SYS_CONNECT):
+		t.rewriteSockaddrArg(pid, uintptr(args[1]), args[2])
+	case int64(unix.SYS_SENDTO):
+		t.rewriteSockaddrArg(pid, uintptr(args[4]), args[5])
+	case int64(unix.SYS_SENDMSG):
+		t.rewriteSendmsg(pid, uintptr(args[1]))
+	}
 }
 
 // reapRemaining kills leftover tracees (threads outliving the main thread
