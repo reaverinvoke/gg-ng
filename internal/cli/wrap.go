@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gg-ng/gg-ng/internal/config"
@@ -36,11 +37,11 @@ func runWrap(cfg *commandConfig, args []string) error {
 	}
 	log.Info("using node", "name", node.Name, "protocol", string(node.Protocol), "addr", node.HostPort())
 
-	bypass := defaultBypass(node)
+	bypass := buildBypass(node, cfg, log)
 	cmd := tracer.Command(args[0], args[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = os.Environ()
-	tr := tracer.New(cmd, tracer.Options{Dialer: dial, Log: log, Bypass: bypass})
+	tr := tracer.New(cmd, tracer.Options{Dialer: dial, Log: log, Bypass: bypass, Seccomp: cfg.Seccomp})
 	return tr.Run()
 }
 
@@ -126,6 +127,57 @@ func fetchSubscription(url string, timeout time.Duration) ([]*link.Node, error) 
 		return nil, err
 	}
 	return sub.Parse(body)
+}
+
+// buildBypass combines the built-in defaults with the user's
+// bypass.cidrs list (config key or GG_BYPASS_CIDRS).
+func buildBypass(node *link.Node, cfg *commandConfig, log *slog.Logger) tracer.BypassFunc {
+	base := defaultBypass(node)
+	raw := firstNonEmpty(cfg.BypassCIDRs, storeString(log, config.KeyBypassCIDRs))
+	var extra []*net.IPNet
+	for _, c := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' }) {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if !strings.Contains(c, "/") {
+			c += "/32"
+		}
+		_, ipnet, err := net.ParseCIDR(c)
+		if err != nil {
+			log.Warn("bypass.cidrs: skipping invalid entry", "cidr", c, "err", err)
+			continue
+		}
+		extra = append(extra, ipnet)
+	}
+	if len(extra) == 0 {
+		return base
+	}
+	return func(host string, port uint16) bool {
+		if base(host, port) {
+			return true
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return false
+		}
+		for _, n := range extra {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// storeString reads a config key defensively (store errors are non-fatal).
+func storeString(log *slog.Logger, k config.Key) string {
+	store, err := config.NewStore(config.DefaultPath())
+	if err != nil {
+		return ""
+	}
+	_ = store.ApplyEnv()
+	return store.GetString(k)
 }
 
 // defaultBypass keeps local and control traffic out of the proxy:

@@ -41,6 +41,7 @@ type Tracer struct {
 	cmd    *exec.Cmd
 	pid    int
 	log    *slog.Logger
+	opts   Options
 	m      *mapper.Mapper
 	bypass BypassFunc
 	d      Dialer
@@ -48,9 +49,10 @@ type Tracer struct {
 	// only; later traps (breakpoints, real traps) are forwarded.
 	seenExec map[int]bool
 	// live tracks every traced tid, so teardown can kill stragglers.
-	live   map[int]bool
-	mu     sync.Mutex
-	relays []*relay.Relay
+	live      map[int]bool
+	seccompOn bool
+	mu        sync.Mutex
+	relays    []*relay.Relay
 	// relaysByTarget reuses one relay (and its UDP session) per target.
 	relaysByTarget map[mapper.Target]*relay.Relay
 }
@@ -66,6 +68,10 @@ type Options struct {
 	Bypass BypassFunc
 	Log    *slog.Logger
 	Dialer Dialer
+	// Seccomp enables the accelerated mode: only connect/sendto/sendmsg
+	// stop the tracee (see seccomp.go). Falls back automatically when the
+	// kernel or architecture does not support it.
+	Seccomp bool
 }
 
 // New prepares the tracer around a fully configured exec.Cmd. The cmd is
@@ -74,6 +80,7 @@ func New(cmd *exec.Cmd, opts Options) *Tracer {
 	return &Tracer{
 		cmd:            cmd,
 		log:            opts.Log,
+		opts:           opts,
 		m:              mapper.New(),
 		bypass:         opts.Bypass,
 		d:              opts.Dialer,
@@ -106,11 +113,14 @@ func (t *Tracer) Run() error {
 	// TRACEEXEC: execs stop with an explicit event instead of a bare trap —
 	// but only if the options are installed BEFORE the child execs, which
 	// is why the initial SIGSTOP of TRACEME is consumed here first.
-	const opts = unix.PTRACE_O_EXITKILL |
+	opts := unix.PTRACE_O_EXITKILL |
 		unix.PTRACE_O_TRACESYSGOOD |
 		unix.PTRACE_O_TRACECLONE |
 		unix.PTRACE_O_TRACEFORK |
 		unix.PTRACE_O_TRACEEXEC
+	if t.opts.Seccomp {
+		opts |= ptraceOptSeccomp
+	}
 	// Consume the initial SIGSTOP so setoptions wins the race against exec.
 	var st unix.WaitStatus
 	if wpid, err := unix.Wait4(t.pid, &st, 0, nil); err == nil && wpid == t.pid && st.Stopped() {
@@ -138,6 +148,15 @@ func (t *Tracer) traceLoop() error {
 	// real program traps and forwarded).
 	started := map[int]bool{}
 	var regs unix.PtraceRegs
+	// resume resumes a tracee: in seccomp mode every continuation is
+	// PTRACE_CONT (the filter brings the tracee back for interesting
+	// syscalls only); otherwise PTRACE_SYSCALL keeps single-stepping.
+	resume := func(pid int, sig int) error {
+		if t.seccompOn {
+			return unix.PtraceCont(pid, sig)
+		}
+		return unix.PtraceSyscall(pid, sig)
+	}
 	for {
 		var status unix.WaitStatus
 		wpid, err := unix.Wait4(-1, &status, unix.WALL, nil)
@@ -176,11 +195,19 @@ func (t *Tracer) traceLoop() error {
 			// initial SIGSTOP; resume the parent. Event stops carry no
 			// pending signal, so the trap is suppressed (signal 0).
 			started[wpid] = true
-			_ = unix.PtraceSyscall(wpid, 0)
+			_ = resume(wpid, 0)
 		case event == unix.PTRACE_EVENT_EXEC:
 			// Exec completed; resume into the new image. No pending signal.
 			started[wpid] = true
-			_ = unix.PtraceSyscall(wpid, 0)
+			_ = resume(wpid, 0)
+		case event == unix.PTRACE_EVENT_SECCOMP && t.seccompOn:
+			// The BPF filter trapped an interesting syscall: rewrite it and
+			// let the syscall execute (PTRACE_CONT — no exit stop follows).
+			started[wpid] = true
+			if nr, args, ok := syscallEnterInfo(wpid); ok {
+				t.handleSyscallEnter(wpid, nr, args)
+			}
+			_ = unix.PtraceCont(wpid, 0)
 		case sig == syscall.SIGTRAP|0x80: // syscall stop (TRACESYSGOOD)
 			started[wpid] = true
 			// Preferred: PTRACE_GET_SYSCALL_INFO — arch-independent entry
@@ -194,7 +221,7 @@ func (t *Tracer) traceLoop() error {
 					t.handleSyscallEnter(wpid, int64(regs.Orig_rax), regArgs(&regs))
 				}
 			}
-			_ = unix.PtraceSyscall(wpid, 0)
+			_ = resume(wpid, 0)
 		case sig == syscall.SIGTRAP:
 			// Bare trap with no event: the synthetic stop raised by
 			// PTRACE_TRACEME's exec. Resume with PTRACE_CONT and the signal
@@ -204,15 +231,15 @@ func (t *Tracer) traceLoop() error {
 			if !started[wpid] {
 				_ = unix.PtraceCont(wpid, 0)
 			} else {
-				_ = unix.PtraceSyscall(wpid, int(sig))
+				_ = resume(wpid, int(sig))
 			}
 		case sig == syscall.SIGSTOP:
 			// Group-stop / initial stop of a fresh thread: resume with the
 			// signal suppressed (re-sending SIGSTOP would re-stop it).
-			_ = unix.PtraceSyscall(wpid, 0)
+			_ = resume(wpid, 0)
 		default:
 			// Forward genuine signals (SIGURG powers Go's preemption).
-			_ = unix.PtraceSyscall(wpid, int(sig))
+			_ = resume(wpid, int(sig))
 		}
 	}
 }

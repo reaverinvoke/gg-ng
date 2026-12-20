@@ -36,10 +36,10 @@ type Relay struct {
 	log    *slog.Logger
 	m      *mapper.Mapper
 
-	upMu       sync.Mutex
-	upstreams  map[string]*udpUpstream
-	closeOnce  sync.Once
-	done       chan struct{}
+	upMu      sync.Mutex
+	upstreams map[string]*udpUpstream
+	closeOnce sync.Once
+	done      chan struct{}
 }
 
 // UDPDialer is the optional UDP relay interface a dialer may implement

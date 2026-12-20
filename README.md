@@ -10,7 +10,7 @@ Why **-ng** (like proxychains4-ng)? Because gg-ng fixes the classic limitations 
 
 | Limitation in gg / proxychains | gg-ng |
 | --- | --- |
-| Sequential node testing (50 nodes = 50 timeouts) | `--select fastest` races **all** nodes in parallel and picks the lowest latency |
+| Sequential node testing (50 nodes = 50 timeouts) | `--select fastest` races **all** nodes in parallel; `interactive` opens an arrow-key picker |
 | Go programs dial from `clone()`-ed threads that escape the trace | `PTRACE_O_TRACECLONE/FORK` + `__WALL` follow **every** thread |
 | Opaque binary config store | Human-readable TOML (`~/.config/gg-ng/config.toml`), atomic writes, `GG_*` env overrides |
 | tcp-only core | Modern Shadowsocks AEAD (SIP004), Trojan, VLESS relays |
@@ -84,12 +84,38 @@ gg-ng bash     # the whole shell is traced; every command goes through the proxy
 | SOCKS5 | ✓ | ✓ | RFC 1928, user/pass auth (RFC 1929), UDP ASSOCIATE |
 | SOCKS4 / 4a | ✓ | — | hostname-in-band for 4a |
 | HTTP(S) CONNECT | ✓ | — | Proxy-Authorization |
-| Shadowsocks AEAD | ✓ | — | SIP002 links, SIP004 framing (aes-128/256-gcm, chacha20-ietf-poly1305, xchacha20), HKDF-SHA1 subkeys |
+| Shadowsocks AEAD | ✓ | ✓ | SIP002 links, SIP004 framing (aes-128/256-gcm, chacha20-ietf-poly1305, xchacha20), 2017-edition UDP |
+| Shadowsocks 2022 | ✓ | ✓ | SIP022, blake3-aes-128/256-gcm, raw base64 PSK, per-session UDP |
 | Shadowsocks stream | ✓ | — | rc4-md5, aes-*-cfb (legacy servers) |
-| Trojan | ✓ | — | TLS enforced (refuses to send the password in the clear), SNI, ws/grpc params parsed |
-| VLESS | ✓ | — | spec header, XTLS `flow` passed through |
+| VMess | ✓ | ✓ | AEAD authentication (alterID=0), AES-128-GCM / ChaCha20-Poly1305 / none payloads |
+| Trojan | ✓ | ✓ | TLS enforced (refuses to send the password in the clear), UDP ASSOCIATE (cmd 0x03) |
+| VLESS | ✓ | — | spec header; REALITY support via uTLS (see below) |
 
-Subscription formats: plain/base64 link lists, SIP008 JSON, Clash YAML (no external YAML dependency).
+**Transports:** TCP, WebSocket (RFC 6455 client, masked frames, wss) and
+gRPC ("gun" framing over HTTP/2, h2c and TLS) for VMess / VLESS / Trojan nodes.
+
+**REALITY** (VLESS/Trojan nodes with `security=reality&pbk=…&sid=…&fp=chrome`):
+the ClientHello is built with uTLS (Chrome fingerprint), the auth session ID
+is sealed per the reference server contract (HKDF-SHA256 over the x25519
+shared secret, AES-GCM with the zeroed-hello as AAD), and the handshake is
+validated end-to-end against the XTLS/REALITY reference server. XTLS Vision
+flow padding is not implemented yet (plain VLESS works over REALITY).
+
+**Plugins:** SIP003 (`?plugin=obfs-local;obfs=http;obfs-host=…`) launches the
+plugin binary with the SS_* env contract and routes the stream through its
+local SOCKS5 listener.
+
+**Tracer:** PTRACE_GET_SYSCALL_INFO entry detection (arch-independent;
+amd64/arm64 verified, 386/arm/riscv-ready) with the register-convention
+fallback, `connect()`/`sendto()`/`sendmsg()` rewriting, a unified TCP+UDP
+relay port, and per-target proxied UDP sessions. Optional seccomp mode
+(`--seccomp` / `GG_SECCOMP=1`) installs a BPF filter so only
+connect/sendto/sendmsg stop the tracee — for syscall-heavy programs this
+removes nearly all ptrace stops.
+
+Subscription formats: plain/base64 link lists, SIP008 JSON, Clash YAML (no
+external YAML dependency), **Surge `[Proxy]`**, **Quantumult X
+`[server_local]`**, legacy Quantumult (base64 KV).
 
 ## Flags
 
@@ -105,9 +131,30 @@ Subscription formats: plain/base64 link lists, SIP008 JSON, Clash YAML (no exter
 
 ## Limitations
 
-- Linux only (ptrace); amd64/arm64 (enter detection uses the x86-64 `Rax == -ENOSYS` convention today — porting to other arches needs the PTRACE_GET_SYSCALL_INFO op).
-- Only AF_INET/AF_INET6 stream `connect()` is rewritten; `sendto()` UDP rewriting (DNS) is not wired yet — use `--bypass-dns` semantics meanwhile.
+- Linux only (ptrace); amd64 and arm64 verified. Entry detection uses
+  PTRACE_GET_SYSCALL_INFO (portable to 386/arm/riscv, not yet exercised on CI).
+- UDP rewriting covers `connect()`-bound sockets, `sendto()` and `sendmsg()`;
+  datagrams ride per-target proxy sessions (SOCKS5 ASSOCIATE, SS UDP,
+  SS2022 UDP, VMess cmd 0x02, Trojan UDP ASSOCIATE). VLESS has no UDP mode yet.
+- REALITY with XTLS Vision flow padding is not implemented (plain VLESS
+  over REALITY works).
+- seccomp mode requires PR_SET_NO_NEW_PRIVS and is gated to amd64/arm64;
+  other architectures silently fall back to full syscall tracing.
 - Sudo drops the parent, so use `sudo gg-ng ...` (not `gg-ng sudo ...`), same as gg.
+
+## Flags
+
+```
+-n, --node string          proxy share-link
+    --subscription string   subscription URL
+-s, --select string        first (default) | fastest | interactive (arrow-key picker)
+    --seccomp              seccomp-accelerated tracing (GG_SECCOMP=1)
+    --bypass-cidrs string  comma-separated CIDRs that bypass the proxy (GG_BYPASS_CIDRS)
+-l, --loglevel string      trace|debug|info|warn|error
+    --bypass-dns           never route DNS through the proxy
+    --no-udp               disable UDP relay support
+    --config string        explicit config file path
+```
 
 ## License
 

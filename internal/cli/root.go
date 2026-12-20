@@ -34,6 +34,8 @@ func addSharedFlags(cmd *cobra.Command, cfg *commandConfig) {
 	pflags.StringVarP(&cfg.Node, "node", "n", "", "proxy share-link (ss://, socks5://, http://, trojan://, vless://)")
 	pflags.StringVar(&cfg.Subscription, "subscription", "", "subscription URL (base64 list, SIP008 JSON or Clash YAML)")
 	pflags.StringVarP(&cfg.Select, "select", "s", "", "node selection policy: first|fastest|interactive")
+	pflags.BoolVar(&cfg.Seccomp, "seccomp", false, "seccomp-accelerated tracing (GG_SECCOMP=1): only connect/sendto/sendmsg stop the tracee")
+	pflags.StringVar(&cfg.BypassCIDRs, "bypass-cidrs", "", "comma-separated CIDRs that bypass the proxy (GG_BYPASS_CIDRS)")
 	pflags.StringVarP(&cfg.LogLevel, "loglevel", "l", "", "log level: trace|debug|info|warn|error")
 	pflags.BoolVar(&cfg.BypassDNS, "bypass-dns", false, "never route DNS traffic through the proxy")
 	pflags.BoolVar(&cfg.NoUDP, "no-udp", false, "disable UDP support in the local relay")

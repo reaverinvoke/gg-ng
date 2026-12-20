@@ -415,14 +415,13 @@ func (c *vmessUDPConn) Read(b []byte) (int, error) {
 // DialUDP opens the VMess UDP session for one target.
 func (d *vmessDialer) DialUDP(host string, port uint16) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	base, err := d.dial(ctx, 0x02, host, port)
 	if err != nil {
-		cancel()
 		return nil, err
 	}
 	vc, ok := base.(*vmessConn)
 	if !ok {
-		cancel()
 		base.Close()
 		return nil, errors.New("vmess udp: unexpected conn type")
 	}

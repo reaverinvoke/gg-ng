@@ -31,6 +31,8 @@ const (
 	KeyLogLevel      Key = "log_level"
 	KeyProxyDNS      Key = "proxy_dns"
 	KeyBypassDNS     Key = "bypass_dns"
+	KeyBypassCIDRs   Key = "bypass.cidrs"
+	KeySeccomp       Key = "seccomp"
 	KeyCacheLastNode Key = "cache.subscription.last_node"
 )
 
@@ -45,6 +47,8 @@ var Defaults = map[Key]any{
 	KeyLogLevel:      "info",
 	KeyProxyDNS:      false,
 	KeyBypassDNS:     true,
+	KeyBypassCIDRs:   "",
+	KeySeccomp:       false,
 	KeyCacheLastNode: "",
 }
 
@@ -59,6 +63,8 @@ var Keys = []Key{
 	KeyLogLevel,
 	KeyProxyDNS,
 	KeyBypassDNS,
+	KeyBypassCIDRs,
+	KeySeccomp,
 	KeyCacheLastNode,
 }
 

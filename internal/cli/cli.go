@@ -13,6 +13,9 @@ import (
 
 // commandConfig gathers every user-facing knob for one invocation.
 type commandConfig struct {
+	Seccomp     bool
+	BypassCIDRs string
+
 	Node         string
 	Subscription string
 	Select       string

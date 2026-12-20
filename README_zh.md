@@ -81,6 +81,8 @@ gg-ng bash     # 整个 shell 被追踪，其中所有命令都走代理
 
 | 协议 | TCP | UDP | 说明 |
 | --- | :-: | :-: | --- |
+| VMess | ✓ | ✓ | AEAD 认证（alterID=0），AES-128-GCM / ChaCha20 / none |
+| Shadowsocks 2022 | ✓ | ✓ | SIP022，blake3-aes-128/256-gcm |
 | SOCKS5 | ✓ | ✓ | RFC 1928，用户名/密码认证（RFC 1929），UDP ASSOCIATE |
 | SOCKS4 / 4a | ✓ | — | 4a 支持带内主机名 |
 | HTTP(S) CONNECT | ✓ | — | Proxy-Authorization |

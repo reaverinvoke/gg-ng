@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gg-ng/gg-ng/internal/link"
@@ -97,7 +96,6 @@ func (p *pluginRunner) start() error {
 	localPort, _ := strconv.Atoi(localPortStr)
 
 	cmd := exec.Command(bin)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL} // die with gg-ng
 	cmd.Env = append(os.Environ(),
 		"SS_REMOTE_HOST="+host,
 		"SS_REMOTE_PORT="+strconv.Itoa(remotePort),
