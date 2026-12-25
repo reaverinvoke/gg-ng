@@ -28,11 +28,13 @@ jobs:
       - name: Test
         run: go test -count=1 ./...
       - name: Build
+        shell: bash
         run: |
           VERSION=$(git describe --tags --always 2>/dev/null || echo dev)
           COMMIT=$(git rev-parse --short HEAD)
           go build -trimpath -ldflags "-s -w -X github.com/gg-ng/gg-ng/internal/buildinfo.Version=$VERSION -X github.com/gg-ng/gg-ng/internal/buildinfo.Commit=$COMMIT" -o gg-ng ./cmd/gg-ng
       - name: Smoke test
+        shell: bash
         run: |
           ./gg-ng version
           ./gg-ng --node socks5://127.0.0.1:1 true && echo "wrap path ok" || true
