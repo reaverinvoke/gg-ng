@@ -255,7 +255,7 @@ func TestVMessRoundTrip(t *testing.T) {
 }
 
 func newAesCipher(key []byte) cipher.Block {
-	b, err := newAesCipher(key)
+	b, err := aes.NewCipher(key)
 	if err != nil {
 		panic(err)
 	}

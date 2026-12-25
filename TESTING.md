@@ -1,9 +1,9 @@
-# gg-ng — Informe de testeo con servicios reales de internet (v0.3.1-test)
+# gg-ng — Informe de testeo con servicios reales de internet (v0.4.0-test)
 
 Metodología: **sing-box v1.14.11** como servidor real de todos los protocolos
 (socks5/http/ss/ss2022/trojan/vless/vmess, transports ws, REALITY), corriendo
-en el sandbox con 11 inbounds, y **destinos reales de internet**
-(api.ipify.org, github.com, 1.1.1.1) a través de la CLI binaria real de gg-ng.
+en el sandbox con 12 inbounds, y **destinos reales de internet**
+(www.cloudflare.com, github.com) a través de la CLI binaria real de gg-ng.
 
 ## Resultados por protocolo (curl HTTPS real a través de gg-ng)
 
@@ -11,15 +11,16 @@ en el sandbox con 11 inbounds, y **destinos reales de internet**
 | --- | --- | --- |
 | socks5 | ✅ PASS | TCP |
 | http (CONNECT) | ✅ PASS | |
-| shadowsocks aes-128-gcm | ✅ PASS | tras fix nonce LE |
+| shadowsocks aes-128-gcm | ✅ PASS | |
 | shadowsocks chacha20-ietf-poly1305 | ✅ PASS | |
-| shadowsocks 2022 | ❌ FAIL | falta EIH (header de identidad SIP022) — pendiente |
-| trojan | ✅ PASS | tras fix de framing |
+| shadowsocks 2022 aes-128 | ✅ PASS | ronda 2: el bug real era el offset del nonce (bytes 0..12, no 4..12) |
+| shadowsocks 2022 aes-256 | ✅ PASS | nuevo inbound dedicado |
+| trojan | ✅ PASS | |
 | vless + TLS | ✅ PASS | |
 | vless + ws | ✅ PASS | |
-| vmess TCP | ✅ PASS | tras fix KDF + length-block + resp-key |
+| vmess TCP | ✅ PASS | |
 | vmess + ws | ✅ PASS | |
-| vless + REALITY | ❌ FAIL | handshake "bad record MAC" contra sing-box; el test unitario contra la referencia xtls/reality sí pasa — interop pendiente |
+| vless + REALITY (flow=xtls-rprx-vision) | ✅ PASS | ronda 2: ECDH con el key share de uTLS, addons protobuf, capa Vision completa con splice XTLS; descarga 1MB sostenida por el túnel |
 
 ## Bugs reales encontrados y corregidos (todos causados por implementaciones
 clean-room no testeadas contra servidores reales)
@@ -76,7 +77,48 @@ clean-room no testeadas contra servidores reales)
 
 ## Pendiente
 
-- ss2022: implementar EIH (header de identidad AES-ECB del SIP022).
-- REALITY contra sing-box (unit test contra xtls/reality pasa).
+- ss2022 con cadena de identidades (EIH): IMPLEMENTADO (TCP y UDP) según el
+  cliente de referencia sing-shadowsocks2 y anclado a un vector KAT
+  independiente (`internal/dialer/ss2022_test.go` TestSS2022EIHVector,
+  generado por `scripts/eih_kat.py`). El servidor de sing-box 1.14 usa
+  sing-shadowsocks v1, que NO soporta EIH (decodifica una única PSK), así
+  que la validación E2E de la cadena no es posible contra este servidor.
 - Verificar `--seccomp`, `--no-udp` (semántica) y config-file.
 - La ruta Windows se valida a nivel build/CI (no ejecutable en este sandbox).
+
+## Bugs reales encontrados y corregidos — ronda 2 (ss2022 + REALITY)
+
+10. **ss2022 nonce offset (el bug real detrás del falso diagnóstico de EIH)**:
+    el nonce de chunk usaba un contador LE en bytes 4..12; la convención de
+    sing (`shadowaead.increaseNonce` / `shadowio`) incrementa desde el byte
+    0 (≡ LE64 en bytes 0..8). El primer chunk (nonce cero) coincidía y el
+    segundo fallaba → "cipher: message authentication failed" en el server.
+11. **ss2022 EIH**: implementadas las cabeceras de identidad extendidas
+    (TCP: salt || EIH_i = AES-ECB(derive("shadowsocks 2022 identity
+    subkey", psk_i||salt)).Encrypt(blake3(psk_{i+1})[:16]); UDP: cadena XOR
+    + ECB sobre el bloque de sesión) para cadenas de PSK ("ipsk:psk").
+12. **REALITY auth key**: el ECDH de autenticación usaba una clave X25519
+    aparte que reemplazaba el dato del key share del hello; la privada que
+    uTLS aplica tras el ServerHello era la original → secreto TLS distinto
+    al del servidor → "bad record MAC". Ahora la AuthKey se deriva del
+    ECDH entre la clave del propio key share de uTLS
+    (`State13.KeyShareKeys.Ecdhe`) y la PBK del servidor, como el cliente
+    de referencia.
+13. **VLESS addons**: los addons (flow) se enviaban como JSON; el formato
+    del protocolo es PROTOBUF (campo 1, length-delimited) — sing-vmess
+    rechazaba con "unknown protobuf message header: 123" ('{' de '{').
+14. **XTLS Vision (xtls-rprx-vision)**: capa completa nueva
+    (`internal/transport/vision.go`): registros con UUID inicial +
+    [cmd][len2][pad2][content][padding], End al detectar app-data TLS
+    interna, y el **splice XTLS**: tras un registro Direct (cmd=2) el
+    servidor escribe fuera del TLS externo — el cliente cambia la lectura
+    al TCP crudo (`NetConn()`), drenando antes los buffers internos del TLS
+    (`input`/`rawInput` vía reflejo, misma técnica que la referencia) para
+    no perder bytes. Además, la respuesta VLESS (2 bytes) llega RAW antes
+    del primer registro vision del servidor.
+15. **REALITY verificación de cert**: el cliente ahora verifica
+    HMAC-SHA512(AuthKey, ed25519_pub) == cert.Signature (el certificado
+    efímero de un server REALITY real); si no calza (MITM/camuflaje), falla
+    en voz alta en vez de túnel silencioso hacia el sitio de camuflaje.
+16. **Relay IPv6**: la dirección de listen en ::1 iba sin corchetes
+    (`::1:0` → "too many colons"); ahora `[::1]:0`.

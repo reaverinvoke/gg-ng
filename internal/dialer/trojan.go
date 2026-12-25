@@ -3,6 +3,7 @@ package dialer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -102,10 +103,20 @@ func (d *vlessDialer) DialContext(ctx context.Context, network, host string, por
 		conn.Close()
 		return nil, fmt.Errorf("vless uuid: %w", err)
 	}
-	// addons: {"flow": "..."} when set.
-	addons := ""
+	// Addons are a protobuf message: field 1 (flow), wire type 2. The
+	// reference servers (xray/sing-vmess) reject anything else — JSON was
+	// never valid here ("unknown protobuf message header").
+	var addons []byte
 	if d.node.Flow != "" {
-		addons = `{"flow":"` + d.node.Flow + `"}`
+		if d.node.Flow != "xtls-rprx-vision" {
+			conn.Close()
+			return nil, fmt.Errorf("vless: unsupported flow %q", d.node.Flow)
+		}
+		addons = append(addons, 0x0A) // (1<<3)|2: length-delimited field 1
+		var l [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(l[:], uint64(len(d.node.Flow)))
+		addons = append(addons, l[:n]...)
+		addons = append(addons, d.node.Flow...)
 	}
 	// Address: type 0x01 IPv4, 0x02 domain, 0x03 IPv6 (spec order).
 	var addr []byte
@@ -135,29 +146,53 @@ func (d *vlessDialer) DialContext(ctx context.Context, network, host string, por
 	// piggy-back it on the first response data. Blocking here deadlocks
 	// against such servers, so the two bytes are consumed lazily on the
 	// first read through vlessLazyResp.
+	// With xtls-rprx-vision the padding layer starts AFTER the (raw)
+	// request header: both sides open with a UUID-prefixed padding record.
+	if d.node.Flow != "" {
+		// The raw conn under TLS/REALITY: after a Direct (cmd=2) vision
+		// record the reference server splices XTLS outside the outer TLS.
+		under := conn
+		if nc, ok := conn.(interface{ NetConn() net.Conn }); ok {
+			under = nc.NetConn()
+		}
+		vc := transport.NewVisionConn(conn, uuid, under)
+		return &vlessLazyResp{Conn: vc, raw: conn, vision: vc}, nil
+	}
 	return &vlessLazyResp{Conn: conn}, nil
 }
 
 // vlessLazyResp consumes the VLESS response header transparently on the
-// first Read.
+// first Read. With xtls-rprx-vision the header arrives RAW, in front of
+// the server's vision padding records (the reference serverConn prepends
+// it outside the padding layer), so it is taken from the TLS conn and the
+// rest of the stream flows through the vision layer.
 type vlessLazyResp struct {
-	net.Conn
-	done bool
+	net.Conn // user-facing stream (vision conn when flow is set)
+	raw      net.Conn // underlying TLS conn (raw response header)
+	vision   net.Conn // non-nil when the vision layer is active
+	done     bool
 }
 
 // Read strips the 2-byte response header (+addons) on first use.
 func (c *vlessLazyResp) Read(p []byte) (int, error) {
 	if !c.done {
 		c.done = true
+		src := c.Conn
+		if c.vision != nil {
+			src = c.raw
+		}
 		head := make([]byte, 2)
-		if _, err := io.ReadFull(c.Conn, head); err != nil {
+		if _, err := io.ReadFull(src, head); err != nil {
 			return 0, fmt.Errorf("vless response: %w", err)
 		}
 		if extra := int(head[1]); extra > 0 {
-			if _, err := io.CopyN(io.Discard, c.Conn, int64(extra)); err != nil {
+			if _, err := io.CopyN(io.Discard, src, int64(extra)); err != nil {
 				return 0, fmt.Errorf("vless addons: %w", err)
 			}
 		}
+	}
+	if c.vision != nil {
+		return c.vision.Read(p)
 	}
 	return c.Conn.Read(p)
 }

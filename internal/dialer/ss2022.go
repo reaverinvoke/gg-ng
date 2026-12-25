@@ -49,33 +49,47 @@ func ss2022Subkey(key, salt []byte, outLen int) []byte {
 	return out
 }
 
-// ss2022Nonce: 12-byte little-endian counter nonce.
+// ss2022Nonce: 12-byte counter nonce, little-endian from byte 0 (the
+// sing shadowaead/shadowio increaseNonce convention, verified against
+// sing-box 1.14 captures).
 func ss2022Nonce(i uint64) []byte {
 	n := make([]byte, 12)
-	binary.LittleEndian.PutUint64(n[4:], i)
+	binary.LittleEndian.PutUint64(n[0:8], i)
 	return n
 }
 
-// ss2022PSK decodes the base64 pre-shared key.
-func ss2022PSK(method, password string) ([]byte, error) {
+// ss2022PSKs decodes the base64 PSK chain ("psk" or, for SIP022 extended
+// identities, "identityPsk:...:psk"; the LAST entry is the session key).
+func ss2022PSKs(method, password string) ([][]byte, error) {
 	want, _ := ss2022Params(method)
 	if want == 0 {
 		return nil, fmt.Errorf("ss2022: unknown method %q", method)
 	}
-	psk, err := base64.StdEncoding.DecodeString(strings.TrimSpace(password))
-	if err != nil {
-		psk, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(password))
+	var psks [][]byte
+	for _, part := range strings.Split(strings.TrimSpace(password), ":") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("ss2022: empty PSK in identity chain")
+		}
+		psk, err := base64.StdEncoding.DecodeString(part)
+		if err != nil {
+			psk, err = base64.RawStdEncoding.DecodeString(part)
+		}
+		if err != nil {
+			psk, err = base64.URLEncoding.DecodeString(part)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ss2022: PSK is not valid base64: %w", err)
+		}
+		if len(psk) != want {
+			return nil, fmt.Errorf("ss2022: PSK is %d bytes, want %d (openssl rand -base64 %d)", len(psk), want, want)
+		}
+		psks = append(psks, psk)
 	}
-	if err != nil {
-		psk, err = base64.URLEncoding.DecodeString(strings.TrimSpace(password))
+	if len(psks) == 0 {
+		return nil, fmt.Errorf("ss2022: missing PSK")
 	}
-	if err != nil {
-		return nil, fmt.Errorf("ss2022: PSK is not valid base64: %w", err)
-	}
-	if len(psk) != want {
-		return nil, fmt.Errorf("ss2022: PSK is %d bytes, want %d (openssl rand -base64 %d)", len(psk), want, want)
-	}
-	return psk, nil
+	return psks, nil
 }
 
 // ss2022MaxChunk is the SIP022 payload cap (0xFFFF, up from 0x3FFF).
@@ -83,19 +97,30 @@ const ss2022MaxChunk = 0xFFFF
 
 // ss2022Dialer speaks the 2022 edition.
 type ss2022Dialer struct {
-	node   *link.Node
-	psk    []byte
-	runner *pluginRunner
-	aead   func(subkey []byte) (cipher.AEAD, error)
+	node    *link.Node
+	psks    [][]byte     // identity chain; the LAST entry is the session key
+	psk     []byte       // session PSK (= last entry)
+	hashes  [][]byte     // blake3(psk_i)[:16] per identity, for the EIH chain
+	block0  cipher.Block // AES-ECB for the UDP separate header (first PSK)
+	runner  *pluginRunner
+	aead    func(subkey []byte) (cipher.AEAD, error)
 }
 
-// newSS2022Dialer validates the node and decodes the PSK once.
+// newSS2022Dialer validates the node and decodes the PSK chain once.
 func newSS2022Dialer(n *link.Node) (Dialer, error) {
-	psk, err := ss2022PSK(n.User, n.Password)
+	psks, err := ss2022PSKs(n.User, n.Password)
 	if err != nil {
 		return nil, err
 	}
-	d := &ss2022Dialer{node: n, psk: psk, runner: newPluginRunner(n)}
+	d := &ss2022Dialer{node: n, psks: psks, psk: psks[len(psks)-1], runner: newPluginRunner(n)}
+	d.hashes = make([][]byte, len(psks))
+	for i, psk := range psks {
+		sum := blake3.Sum512(psk)
+		d.hashes[i] = sum[:16]
+	}
+	if d.block0, err = aes.NewCipher(psks[0]); err != nil {
+		return nil, err
+	}
 	d.aead = func(subkey []byte) (cipher.AEAD, error) {
 		block, err := aes.NewCipher(subkey)
 		if err != nil {
@@ -104,6 +129,33 @@ func newSS2022Dialer(n *link.Node) (Dialer, error) {
 		return cipher.NewGCM(block)
 	}
 	return d, nil
+}
+
+// identityHeaders builds the SIP022 extended identity headers for a PSK
+// chain: EIH_i = AES-ECB(identitySubkey_i).Encrypt(blake3(psk_{i+1})[:16])
+// with identitySubkey_i = blake3 derive_key("shadowsocks 2022 identity
+// subkey", psk_i || salt). They go on the wire right after the salt
+// (sing-box / sing-shadowsocks2 compatible).
+func (d *ss2022Dialer) identityHeaders(salt []byte) []byte {
+	if len(d.psks) < 2 {
+		return nil
+	}
+	out := make([]byte, 0, 16*(len(d.psks)-1))
+	for i := 0; i < len(d.psks)-1; i++ {
+		mat := make([]byte, 0, len(d.psks[i])+len(salt))
+		mat = append(mat, d.psks[i]...)
+		mat = append(mat, salt...)
+		sub := make([]byte, len(d.psks[i]))
+		blake3.DeriveKey(sub, "shadowsocks 2022 identity subkey", mat)
+		block, err := aes.NewCipher(sub)
+		if err != nil {
+			return nil
+		}
+		h := make([]byte, 16)
+		block.Encrypt(h, d.hashes[i+1])
+		out = append(out, h...)
+	}
+	return out
 }
 
 // ss2022Writer frames one direction: header chunks first, then
@@ -180,10 +232,11 @@ func (d *ss2022Dialer) DialContext(ctx context.Context, network, host string, po
 	binary.BigEndian.PutUint64(fixed[1:9], uint64(time.Now().Unix()))
 	binary.BigEndian.PutUint16(fixed[9:11], uint16(len(varHdr)))
 
-	// salt + both header chunks MUST go out in one write (detection
-	// prevention, spec §3.1.4).
+	// salt + identity headers + both header chunks MUST go out in one
+	// write (detection prevention, spec §3.1.4).
 	burst := make([]byte, 0, saltLen+27+len(varHdr)+32)
 	burst = append(burst, salt...)
+	burst = append(burst, d.identityHeaders(salt)...)
 	burst = append(burst, enc.Seal(nil, ss2022Nonce(w.counter), fixed, nil)...)
 	w.counter++
 	burst = append(burst, enc.Seal(nil, ss2022Nonce(w.counter), varHdr, nil)...)
@@ -366,11 +419,17 @@ func (d *ss2022Dialer) DialUDP(host string, port uint16) (net.Conn, error) {
 		udp.Close()
 		return nil, err
 	}
+	block0, err := aes.NewCipher(d.psks[0])
+	if err != nil {
+		udp.Close()
+		return nil, err
+	}
 	return &ss2022UDPConn{
 		udp:       udp,
 		raddr:     raddr,
-		block:     block,
-		psk:       d.psk,
+		block:     block,  // server→client separate header (last PSK)
+		block0:    block0, // client→server separate header (first PSK)
+		d:         d,
 		sessionID: sessionID,
 		target:    ssEncodeAddress(host, port),
 	}, nil
@@ -383,7 +442,8 @@ type ss2022UDPConn struct {
 	udp       *net.UDPConn
 	raddr     *net.UDPAddr
 	block     cipher.Block
-	psk       []byte
+	block0    cipher.Block
+	d         *ss2022Dialer
 	sessionID []byte
 	target    []byte
 	packetID  uint64
@@ -396,8 +456,8 @@ func (c *ss2022UDPConn) Write(b []byte) (int, error) {
 	copy(sep[0:8], c.sessionID)
 	binary.BigEndian.PutUint64(sep[8:16], c.packetID)
 	enc := make([]byte, 16)
-	c.block.Encrypt(enc, sep) // single ECB block per the spec
-	sub := ss2022Subkey(c.psk, c.sessionID, len(c.psk))
+	c.block0.Encrypt(enc, sep) // single ECB block per the spec
+	sub := ss2022Subkey(c.d.psk, c.sessionID, len(c.d.psk))
 	a, err := aes.NewCipher(sub)
 	if err != nil {
 		return 0, err
@@ -413,7 +473,23 @@ func (c *ss2022UDPConn) Write(b []byte) (int, error) {
 	body = append(body, 0x00, 0x00) // padding length 0 (payload present)
 	body = append(body, c.target...)
 	body = append(body, b...)
-	pkt := append(enc, g.Seal(nil, sep[4:16], body, nil)...)
+	pkt := enc
+	// UDP identity chain: each EIH block XORs the raw session block with
+	// blake3(psk_{i+1})[:16] and ECB-encrypts it with psk_i (sing client
+	// compatible); the session block itself was already ECB'd with psk_0.
+	for i := 0; i < len(c.d.psks)-1; i++ {
+		h := make([]byte, 16)
+		for j := range h {
+			h[j] = c.d.hashes[i+1][j] ^ sep[j]
+		}
+		blk, err := aes.NewCipher(c.d.psks[i])
+		if err != nil {
+			return 0, err
+		}
+		blk.Encrypt(h, h)
+		pkt = append(pkt, h...)
+	}
+	pkt = append(pkt, g.Seal(nil, sep[4:16], body, nil)...)
 	if _, err := c.udp.WriteToUDP(pkt, c.raddr); err != nil {
 		return 0, err
 	}
@@ -432,7 +508,7 @@ func (c *ss2022UDPConn) Read(b []byte) (int, error) {
 	}
 	sep := make([]byte, 16)
 	c.block.Decrypt(sep, buf[:16])
-	sub := ss2022Subkey(c.psk, sep[0:8], len(c.psk))
+	sub := ss2022Subkey(c.d.psk, sep[0:8], len(c.d.psk))
 	a, _ := aes.NewCipher(sub)
 	g, _ := cipher.NewGCM(a)
 	body, err := g.Open(nil, sep[4:16], buf[16:n], nil)

@@ -77,7 +77,12 @@ func NewAddr(d Dialer, m *mapper.Mapper, target mapper.Target, listenIP string, 
 		network = "tcp6"
 		udpIP = net.ParseIP("::1")
 	}
-	ln, err := net.Listen(network, listenIP+":0")
+	listenAddr := listenIP + ":0"
+	if listenIP == "::1" {
+		// IPv6 literals need brackets in Go's listen address form.
+		listenAddr = "[::1]:0"
+	}
+	ln, err := net.Listen(network, listenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("relay listen: %w", err)
 	}

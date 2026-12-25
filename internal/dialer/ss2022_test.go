@@ -9,6 +9,7 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -306,13 +307,13 @@ func TestSS2022UDP(t *testing.T) {
 
 // TestSS2022PSKValidation checks PSK size/method mismatches fail early.
 func TestSS2022PSKValidation(t *testing.T) {
-	if _, err := ss2022PSK("2022-blake3-aes-128-gcm", "too-short"); err == nil {
+	if _, err := ss2022PSKs("2022-blake3-aes-128-gcm", "too-short"); err == nil {
 		t.Error("expected error for non-base64 PSK")
 	}
-	if _, err := ss2022PSK("2022-blake3-aes-128-gcm", base64Std(make([]byte, 32))); err == nil {
+	if _, err := ss2022PSKs("2022-blake3-aes-128-gcm", base64Std(make([]byte, 32))); err == nil {
 		t.Error("expected error for wrong-size PSK")
 	}
-	if _, err := ss2022PSK("2022-blake3-aes-128-gcm", base64Std(make([]byte, 16))); err != nil {
+	if _, err := ss2022PSKs("2022-blake3-aes-128-gcm", base64Std(make([]byte, 16))); err != nil {
 		t.Errorf("valid 16B PSK rejected: %v", err)
 	}
 }
@@ -336,4 +337,32 @@ func cipherByMethod(method string, subkey []byte) (cipher.AEAD, error) {
 		return nil, err
 	}
 	return cipher.NewGCM(blk)
+}
+
+// TestSS2022EIHVector anchors the extended-identity-header chain to a
+// vector generated with an INDEPENDENT implementation (python-blake3 +
+// cryptography, scripts/eih_kat.py) of the sing-shadowsocks2 client
+// algorithm: EIH_i = AES-ECB(derive("shadowsocks 2022 identity subkey",
+// psk_i||salt)).Encrypt(blake3(psk_{i+1})[:16]).
+func TestSS2022EIHVector(t *testing.T) {
+	pskA, err1 := base64.StdEncoding.DecodeString("DF7wjMJjbmchn4eOaN91og==")
+	pskB, err2 := base64.StdEncoding.DecodeString("XsiGbWUpxoxscBGuHhsz+A==")
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	d := &ss2022Dialer{psks: [][]byte{pskA, pskB}, psk: pskB}
+	d.hashes = make([][]byte, 2)
+	for i, psk := range d.psks {
+		sum := blake3.Sum512(psk)
+		d.hashes[i] = sum[:16]
+	}
+	salt := make([]byte, 16)
+	for i := range salt {
+		salt[i] = byte(i)
+	}
+	got := d.identityHeaders(salt)
+	want := "5988b4f48447256ef137c511c12bd5b8"
+	if hex.EncodeToString(got) != want {
+		t.Errorf("EIH vector mismatch: got %x, want %s", got, want)
+	}
 }
