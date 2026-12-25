@@ -29,6 +29,22 @@ gg-ng starts your command as a child and follows it with `ptrace`:
 
 All threads are followed (`PTRACE_O_TRACECLONE`, `waitpid(-1, __WALL)`), which is what makes Go programs work — the classic proxychains pain point (see [rofl0r/proxychains-ng#199](https://github.com/rofl0r/proxychains-ng/issues/199)).
 
+## Platform support
+
+| Platform | Backend | Status |
+| --- | --- | --- |
+| Linux amd64/arm64 | ptrace syscall tracer | ✅ stable |
+| Windows amd64/arm64 | WinDivert NAT redirector | ✅ new in v0.3.0 |
+
+**Windows**: gg-ng uses [WinDivert](https://github.com/basil00/WinDivert)
+(clean-room integration, LGPL) to NAT the child's traffic to the local
+relay — Windows has no ptrace. Run from an **elevated (Administrator)
+terminal**; WinDivert installs its signed driver on first use. Ship
+`WinDivert.dll`, `WinDivert64.sys` (or `WinDivert32.sys`) next to
+`gg-ng.exe`, or use the release zip which bundles them. The whole child
+process tree is tracked via a Job Object (it dies with gg-ng), and
+grandchildren are redirected too.
+
 ## Install
 
 ```bash

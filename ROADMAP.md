@@ -24,6 +24,8 @@ boxes are Linux/386, Shadowsocks v2ray-plugin, and the Surge/Quantumult subscrip
 | Base64 / Clash / SIP008 subscriptions | ✅ | no external YAML dependency |
 | Surge / Quantumult(X) subscriptions | ❌ | unchecked in gg too |
 
+**v0.3.0: Windows support (WinDivert NAT + Job Object, no ptrace needed)** — see README "Platform support".
+
 **gg-ng advantages over gg:** parallel node racing (`--select fastest`), correct
 multi-thread tracer (`TRACECLONE/FORK` + `__WALL` + `PTRACE_EVENT_EXEC`), human-readable
 TOML config + `GG_*` env overrides, CI + goreleaser for amd64/arm64/386/arm, bilingual docs.

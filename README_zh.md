@@ -29,6 +29,21 @@ gg-ng 把你的命令作为子进程启动，并用 `ptrace` 跟随它：
 
 全部线程都会被跟随（`PTRACE_O_TRACECLONE`、`waitpid(-1, __WALL)`）—— 这正是 Go 程序能工作的关键，也是 proxychains 的经典痛点（见 [rofl0r/proxychains-ng#199](https://github.com/rofl0r/proxychains-ng/issues/199)）。
 
+## 平台支持
+
+| 平台 | 后端 | 状态 |
+| --- | --- | --- |
+| Linux amd64/arm64 | ptrace 系统调用跟踪 | ✅ 稳定 |
+| Windows amd64/arm64 | WinDivert NAT 重定向器 | ✅ v0.3.0 新增 |
+
+**Windows**：gg-ng 通过 [WinDivert](https://github.com/basil00/WinDivert)
+（净室集成，LGPL 许可）把子进程流量 NAT 到本地中继 —— Windows 没有
+ptrace。请以**管理员终端**运行；WinDivert 会在首次使用时安装其签名
+驱动。需将 `WinDivert.dll`、`WinDivert64.sys`（或 `WinDivert32.sys`）
+放在 `gg-ng.exe` 同目录，或直接使用已捆绑这些文件的 release 压缩包。
+子进程树通过 Job Object 跟踪（随 gg-ng 一起退出），孙进程同样会被
+重定向。
+
 ## 安装
 
 ```bash

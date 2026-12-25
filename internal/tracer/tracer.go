@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package tracer follows a child process with ptrace and rewrites its
 // connect() syscalls to point at the local relay.
 //

@@ -1,3 +1,5 @@
+//go:build linux
+
 package tracer
 
 import (
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -109,6 +112,52 @@ func buildChild(t *testing.T) string {
 	return bin
 }
 
+// capturedOutput is a synchronized stdout/stderr sink for traced children.
+// The tracer reaps the child with Wait4 itself, so exec.Cmd's internal
+// copy goroutines are only joined by cmd.Wait(); until that happens the
+// builder is still being written to (a data race under -race). wait()
+// closes the pipe and joins the copiers.
+type capturedOutput struct {
+	cmd  *exec.Cmd
+	b    strings.Builder
+	mu   sync.Mutex
+	done chan struct{}
+}
+
+func newCapturedOutput(cmd *exec.Cmd) *capturedOutput {
+	co := &capturedOutput{cmd: cmd, done: make(chan struct{})}
+	w := &syncWriter{co: co}
+	cmd.Stdout = w
+	cmd.Stderr = w
+	return co
+}
+
+// syncWriter serializes writes into the builder.
+type syncWriter struct{ co *capturedOutput }
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.co.mu.Lock()
+	defer w.co.mu.Unlock()
+	return w.co.b.Write(p)
+}
+
+// wait joins exec's copy goroutines (safe after the child exited: the
+// pipes hit EOF and the copiers return) and returns the captured text.
+func (co *capturedOutput) wait() string {
+	co.cmd.Wait() // joins the copy goroutines; exit status already reaped
+	close(co.done)
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	return co.b.String()
+}
+
+// String returns the text captured so far.
+func (co *capturedOutput) String() string {
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	return co.b.String()
+}
+
 // TestTracerRewritesConnect is the end-to-end integration test: the child
 // dials an unroutable test address, the tracer rewrites it to the relay,
 // the relay dials through the fake proxy dialer, and the child receives
@@ -118,9 +167,7 @@ func TestTracerRewritesConnect(t *testing.T) {
 	bin := buildChild(t)
 
 	cmd := Command(bin)
-	var out strings.Builder
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	out := newCapturedOutput(cmd)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tr := New(cmd, Options{Dialer: &fakeDialer{upstream: upAddr}, Log: log})
 	done := make(chan error, 1)
@@ -275,9 +322,7 @@ func TestTracerRewritesUDP(t *testing.T) {
 	bin := buildChildSource(t, udpChildSource)
 	saw := make(chan string, 4)
 	cmd := Command(bin)
-	var out strings.Builder
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	out := newCapturedOutput(cmd)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tr := New(cmd, Options{Dialer: &fakeUDPDialer{saw: saw}, Log: log})
 	done := make(chan error, 1)
@@ -290,8 +335,9 @@ func TestTracerRewritesUDP(t *testing.T) {
 	case <-time.After(60 * time.Second):
 		t.Fatal("tracer did not finish")
 	}
-	if !strings.Contains(out.String(), "child udp read: UDP-OK:query-payload") {
-		t.Errorf("child did not receive the proxied UDP reply; output: %q", out.String())
+	final := out.wait()
+	if !strings.Contains(final, "child udp read: UDP-OK:query-payload") {
+		t.Errorf("child did not receive the proxied UDP reply; output: %q", final)
 	}
 	select {
 	case target := <-saw:

@@ -61,7 +61,20 @@ type udpUpstream struct {
 // The listener is bound before returning, so the tracer can rewrite the
 // child's sockaddr immediately without a race.
 func New(d Dialer, m *mapper.Mapper, target mapper.Target, log *slog.Logger) (*Relay, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return NewAddr(d, m, target, "127.0.0.1", log)
+}
+
+// NewAddr is New with an explicit loopback listen IP ("127.0.0.1" or
+// "::1"). The WinDivert backend needs ::1 for IPv6 destinations because
+// the NAT preserves the address family of the original target.
+func NewAddr(d Dialer, m *mapper.Mapper, target mapper.Target, listenIP string, log *slog.Logger) (*Relay, error) {
+	network := "tcp"
+	udpIP := net.IPv4(127, 0, 0, 1)
+	if listenIP == "::1" {
+		network = "tcp6"
+		udpIP = net.ParseIP("::1")
+	}
+	ln, err := net.Listen(network, listenIP+":0")
 	if err != nil {
 		return nil, fmt.Errorf("relay listen: %w", err)
 	}
@@ -69,7 +82,7 @@ func New(d Dialer, m *mapper.Mapper, target mapper.Target, log *slog.Logger) (*R
 	// Bind the UDP socket on the SAME port: TCP and UDP namespaces are
 	// independent, so one port serves both the stream relay and the
 	// datagram relay (the tracer rewrites connect() and sendto() alike).
-	udp, uerr := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: addr.Port})
+	udp, uerr := net.ListenUDP("udp", &net.UDPAddr{IP: udpIP, Port: addr.Port})
 	r := &Relay{
 		ln:        ln,
 		udp:       udp,

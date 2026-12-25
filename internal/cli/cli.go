@@ -124,6 +124,8 @@ func commandConfigFromFlags(root *cobra.Command) *commandConfig {
 	cfg.BypassDNS, _ = fs.GetBool("bypass-dns")
 	cfg.NoUDP, _ = fs.GetBool("no-udp")
 	cfg.ConfigFile = get("config")
+	cfg.Seccomp, _ = fs.GetBool("seccomp")
+	cfg.BypassCIDRs = get("bypass-cidrs")
 	return cfg
 }
 

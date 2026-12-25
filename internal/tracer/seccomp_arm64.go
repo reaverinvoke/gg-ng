@@ -1,3 +1,5 @@
+//go:build linux
+
 package tracer
 
 // arm64 register plumbing for the seccomp injection.

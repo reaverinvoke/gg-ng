@@ -15,9 +15,9 @@ import (
 	"github.com/gg-ng/gg-ng/internal/config"
 	"github.com/gg-ng/gg-ng/internal/dialer"
 	"github.com/gg-ng/gg-ng/internal/link"
+	"github.com/gg-ng/gg-ng/internal/redirect"
 	"github.com/gg-ng/gg-ng/internal/selector"
 	"github.com/gg-ng/gg-ng/internal/sub"
-	"github.com/gg-ng/gg-ng/internal/tracer"
 )
 
 // runWrap is the main wrapper path:
@@ -38,11 +38,12 @@ func runWrap(cfg *commandConfig, args []string) error {
 	log.Info("using node", "name", node.Name, "protocol", string(node.Protocol), "addr", node.HostPort())
 
 	bypass := buildBypass(node, cfg, log)
-	cmd := tracer.Command(args[0], args[1:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = os.Environ()
-	tr := tracer.New(cmd, tracer.Options{Dialer: dial, Log: log, Bypass: bypass, Seccomp: cfg.Seccomp})
-	return tr.Run()
+	return redirect.Wrap(redirect.CommandSpec{Path: args[0], Args: args[1:]}, redirect.Options{
+		Dialer:  dial,
+		Log:     log,
+		Bypass:  bypass,
+		Seccomp: cfg.Seccomp,
+	})
 }
 
 // resolveNode produces the node to use plus a ready dialer, honoring the
@@ -131,7 +132,7 @@ func fetchSubscription(url string, timeout time.Duration) ([]*link.Node, error) 
 
 // buildBypass combines the built-in defaults with the user's
 // bypass.cidrs list (config key or GG_BYPASS_CIDRS).
-func buildBypass(node *link.Node, cfg *commandConfig, log *slog.Logger) tracer.BypassFunc {
+func buildBypass(node *link.Node, cfg *commandConfig, log *slog.Logger) redirect.BypassFunc {
 	base := defaultBypass(node)
 	raw := firstNonEmpty(cfg.BypassCIDRs, storeString(log, config.KeyBypassCIDRs))
 	var extra []*net.IPNet
@@ -183,7 +184,7 @@ func storeString(log *slog.Logger, k config.Key) string {
 // defaultBypass keeps local and control traffic out of the proxy:
 // loopback, link-local, RFC1918-like ranges, and the proxy node itself
 // (else its own dial would loop through the relay).
-func defaultBypass(node *link.Node) tracer.BypassFunc {
+func defaultBypass(node *link.Node) redirect.BypassFunc {
 	nodeIPs := map[string]bool{}
 	if node != nil {
 		if ips, err := net.LookupIP(node.Host); err == nil {

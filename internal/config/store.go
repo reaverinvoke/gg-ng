@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -78,11 +79,19 @@ type Store struct {
 }
 
 // DefaultPath returns the config file path, overridable with $GG_CONFIG.
+// Linux/BSD follow XDG (~/.config/gg-ng/config.toml); Windows uses
+// %AppData%\gg-ng\config.toml (os.UserConfigDir handles both).
 func DefaultPath() string {
 	if p := os.Getenv("GG_CONFIG"); p != "" {
 		return p
 	}
-	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" && filepath.IsAbs(dir) {
+	if runtime.GOOS != "windows" {
+		if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" && filepath.IsAbs(dir) {
+			return filepath.Join(dir, "gg-ng", "config.toml")
+		}
+	}
+	dir, err := os.UserConfigDir()
+	if err == nil && dir != "" {
 		return filepath.Join(dir, "gg-ng", "config.toml")
 	}
 	home, err := os.UserHomeDir()

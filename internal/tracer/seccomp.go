@@ -1,3 +1,5 @@
+//go:build linux
+
 package tracer
 
 // Optional seccomp-accelerated tracing: instead of stopping on every
