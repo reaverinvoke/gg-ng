@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -123,12 +124,24 @@ func TestDefaultPathXDG(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", home)
 	got := DefaultPath()
-	want := filepath.Join(home, "gg-ng", "config.toml")
-	if got != want {
-		t.Errorf("DefaultPath = %q, want %q", got, want)
+	if runtime.GOOS == "windows" {
+		// Windows ignores XDG and uses %AppData%\gg-ng instead.
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			t.Skip("no UserConfigDir available")
+		}
+		want := filepath.Join(dir, "gg-ng", "config.toml")
+		if got != want {
+			t.Errorf("DefaultPath = %q, want %q", got, want)
+		}
+	} else {
+		want := filepath.Join(home, "gg-ng", "config.toml")
+		if got != want {
+			t.Errorf("DefaultPath = %q, want %q", got, want)
+		}
 	}
 	t.Setenv("GG_CONFIG", "/custom/path.toml")
-	if got := DefaultPath(); got != "/custom/path.toml" {
+	if got := DefaultPath(); got != filepath.FromSlash("/custom/path.toml") {
 		t.Errorf("GG_CONFIG override = %q", got)
 	}
 }
