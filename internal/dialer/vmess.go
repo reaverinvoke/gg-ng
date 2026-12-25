@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"hash/fnv"
 	"io"
@@ -38,21 +39,26 @@ const vmessKDFSalt = "VMess AEAD KDF"
 // vmessCmdKeySalt is appended to the UUID when deriving the command key.
 const vmessCmdKeySalt = "c48619fe-8f02-49e0-b9e9-edf763e17e21"
 
-// vmessKDF derives key material as nested HMAC-SHA256 chains: the innermost
-// HMAC is keyed with vmessKDFSalt over key, then every path re-wraps the
-// digest as the HMAC keyed with the path string.
+// vmessKDF derives key material with the VMess AEAD KDF: a chain of
+// HMAC-SHA256 levels where each level's HASH FUNCTION is the previous
+// level's HMAC constructor, the outermost level is keyed with the LAST
+// path, and the key material is the message. This is the exact semantic
+// of v2ray's aead.KDF (verified against its published test vector
+// 53e9d7e1...); a flat "HMAC(output) = message of next" chain produces
+// different bytes and every real server rejects the handshake.
 func vmessKDF(key []byte, paths ...string) []byte {
-	h := hmacSHA256([]byte(vmessKDFSalt), key)
-	for _, p := range paths {
-		h = hmacSHA256([]byte(p), h)
+	if len(paths) == 0 {
+		return nil
 	}
-	return h
-}
-
-func hmacSHA256(key, msg []byte) []byte {
-	h := hmac.New(sha256.New, key)
-	h.Write(msg)
-	return h.Sum(nil)
+	ctor := func() hash.Hash { return hmac.New(sha256.New, []byte(vmessKDFSalt)) }
+	for _, p := range paths[:len(paths)-1] {
+		p := p
+		prev := ctor
+		ctor = func() hash.Hash { return hmac.New(prev, []byte(p)) }
+	}
+	mac := hmac.New(ctor, []byte(paths[len(paths)-1]))
+	mac.Write(key)
+	return mac.Sum(nil)
 }
 
 // vmessCmdKey = MD5(UUID + cmdKeySalt), per the spec's CmdKey definition.
@@ -210,7 +216,11 @@ func (d *vmessDialer) dial(ctx context.Context, cmd byte, host string, port uint
 	aHeader := aead.Seal(nil, aeadNonce, hdr, auid)
 	lb, _ := aes.NewCipher(lenKey)
 	lenAead, _ := cipher.NewGCM(lb)
-	aLength := lenAead.Seal(nil, lenNonce, []byte{byte(len(aHeader) >> 8), byte(len(aHeader))}, auid)
+	// The length block carries the PLAINTEXT header length (the server
+	// reads headerLen+16 ciphertext bytes); sealing len(aHeader) here —
+	// the ciphertext length — made every real server reject the request
+	// (found by byte-level capture diffing against the sing-box client).
+	aLength := lenAead.Seal(nil, lenNonce, []byte{byte(len(hdr) >> 8), byte(len(hdr))}, auid)
 
 	wire := make([]byte, 0, 16+18+8+len(aHeader))
 	wire = append(wire, auid...)
@@ -222,7 +232,10 @@ func (d *vmessDialer) dial(ctx context.Context, cmd byte, host string, port uint
 		return nil, fmt.Errorf("vmess write request: %w", err)
 	}
 
-	// Response header: derive from SHA256 of the request key/IV.
+	// Response header material: derive from SHA256 of the request key/IV.
+	// The header itself is consumed LAZILY on the first read — reference
+	// clients (sing-vmess) do the same because servers may piggy-back the
+	// response header on the first data instead of sending it eagerly.
 	respKey := sha256.Sum256(key)
 	respIV := sha256.Sum256(iv)
 	respLenKey := vmessKDF(respKey[:16], "AEAD Resp Header Len Key")[:16]
@@ -231,37 +244,37 @@ func (d *vmessDialer) dial(ctx context.Context, cmd byte, host string, port uint
 	respPayNonce := vmessKDF(respIV[:16], "AEAD Resp Header IV")[:12]
 	rb, _ := aes.NewCipher(respLenKey)
 	respLenAead, _ := cipher.NewGCM(rb)
-	head := make([]byte, 18)
-	if _, err := io.ReadFull(base, head); err != nil {
-		base.Close()
-		return nil, fmt.Errorf("vmess read response length: %w", err)
+	readRespHeader := func() error {
+		head := make([]byte, 18)
+		if _, err := io.ReadFull(base, head); err != nil {
+			return fmt.Errorf("vmess read response length: %w", err)
+		}
+		lplain, err := respLenAead.Open(nil, respLenNonce, head, nil)
+		if err != nil {
+			return fmt.Errorf("vmess response length auth: %w", err)
+		}
+		body := make([]byte, int(binary.BigEndian.Uint16(lplain))+16)
+		if _, err := io.ReadFull(base, body); err != nil {
+			return fmt.Errorf("vmess read response header: %w", err)
+		}
+		pb, _ := aes.NewCipher(respPayKey)
+		respPayAead, _ := cipher.NewGCM(pb)
+		rplain, err := respPayAead.Open(nil, respPayNonce, body, nil)
+		if err != nil {
+			return fmt.Errorf("vmess response header auth: %w", err)
+		}
+		if len(rplain) < 2 || rplain[0] != respV[0] {
+			return errors.New("vmess: response auth V mismatch")
+		}
+		return nil
 	}
-	lplain, err := respLenAead.Open(nil, respLenNonce, head, nil)
-	if err != nil {
-		base.Close()
-		return nil, fmt.Errorf("vmess response length auth: %w", err)
-	}
-	// The response payload block is L plaintext bytes plus the GCM tag.
-	body := make([]byte, int(binary.BigEndian.Uint16(lplain))+16)
-	if _, err := io.ReadFull(base, body); err != nil {
-		base.Close()
-		return nil, fmt.Errorf("vmess read response header: %w", err)
-	}
-	pb, _ := aes.NewCipher(respPayKey)
-	respPayAead, _ := cipher.NewGCM(pb)
-	rplain, err := respPayAead.Open(nil, respPayNonce, body, nil)
-	if err != nil {
-		base.Close()
-		return nil, fmt.Errorf("vmess response header auth: %w", err)
-	}
-	if len(rplain) < 2 || rplain[0] != respV[0] {
-		base.Close()
-		return nil, errors.New("vmess: response auth V mismatch")
+	lazy := func(inner net.Conn) net.Conn {
+		return &vmessLazyResp{conn: base, inner: inner, init: readRespHeader}
 	}
 
 	// Data streams: AES-128-GCM with per-chunk counters.
 	if sec == 0x05 {
-		return &vmessPlainConn{conn: base, mask: vmessShake(iv), respMask: vmessShake(respIV[:16])}, nil
+		return lazy(&vmessPlainConn{conn: base, mask: vmessShake(iv), respMask: vmessShake(respIV[:16])}), nil
 	}
 	var dataAead cipher.AEAD
 	if sec == 0x04 {
@@ -281,15 +294,72 @@ func (d *vmessDialer) dial(ctx context.Context, cmd byte, host string, port uint
 		base.Close()
 		return nil, err
 	}
-	return &vmessConn{
+	// Response direction: the server encrypts data with
+	// responseKey = SHA256(requestKey)[:16] (AES) or the MD5-expanded
+	// variant (chacha), never with the request key. A single AEAD for
+	// both directions made every real server's replies undecryptable.
+	var respAead cipher.AEAD
+	rk := sha256.Sum256(key)
+	if sec == 0x04 {
+		ck1 := md5.Sum(rk[:16])
+		ck2 := md5.Sum(ck1[:])
+		respAead, err = chacha20poly1305.New(append(ck1[:], ck2[:]...))
+	} else {
+		rb, derr := aes.NewCipher(rk[:16])
+		if derr != nil {
+			base.Close()
+			return nil, derr
+		}
+		respAead, err = cipher.NewGCM(rb)
+	}
+	if err != nil {
+		base.Close()
+		return nil, err
+	}
+	return lazy(&vmessConn{
 		conn:     base,
 		aead:     dataAead,
+		respAead: respAead,
 		iv:       iv,
 		respIV:   respIV[:16],
 		mask:     vmessShake(iv),
 		respMask: vmessShake(respIV[:16]),
-	}, nil
+	}), nil
 }
+
+// vmessLazyResp consumes the encrypted response header transparently on
+// the first Read; real servers may not send it eagerly. Everything but
+// the first read delegates to the inner data stream.
+type vmessLazyResp struct {
+	conn  net.Conn // the raw stream the response header arrives on
+	inner net.Conn // the data stream (vmessConn / vmessPlainConn)
+	init  func() error
+	done  bool
+}
+
+// Read initializes (reads + validates the response header) on first use.
+func (v *vmessLazyResp) Read(p []byte) (int, error) {
+	if !v.done {
+		v.done = true
+		if err := v.init(); err != nil {
+			return 0, err
+		}
+	}
+	return v.inner.Read(p)
+}
+
+// Write goes through the inner data stream (chunk framing + masking).
+func (v *vmessLazyResp) Write(p []byte) (int, error) { return v.inner.Write(p) }
+
+// Close closes the raw stream.
+func (v *vmessLazyResp) Close() error { return v.conn.Close() }
+
+// LocalAddr, RemoteAddr and deadline setters mirror the raw stream.
+func (v *vmessLazyResp) LocalAddr() net.Addr                { return v.conn.LocalAddr() }
+func (v *vmessLazyResp) RemoteAddr() net.Addr               { return v.conn.RemoteAddr() }
+func (v *vmessLazyResp) SetDeadline(t time.Time) error      { return v.conn.SetDeadline(t) }
+func (v *vmessLazyResp) SetReadDeadline(t time.Time) error  { return v.conn.SetReadDeadline(t) }
+func (v *vmessLazyResp) SetWriteDeadline(t time.Time) error { return v.conn.SetWriteDeadline(t) }
 
 // vmessShake creates the Shake128 length-mask stream for one direction.
 func vmessShake(seed []byte) sha3.ShakeHash {
@@ -321,6 +391,7 @@ const vmessMaxChunk = 0x3FFF
 // vmessConn carries the encrypted chunk stream after the handshake.
 type vmessConn struct {
 	conn     net.Conn
+	respAead cipher.AEAD
 	aead     cipher.AEAD
 	iv       []byte
 	respIV   []byte
@@ -365,7 +436,7 @@ func (c *vmessConn) Read(p []byte) (int, error) {
 			c.reof = true
 			return 0, err
 		}
-		plain, err := c.aead.Open(nil, vmessChunkNonce(c.respIV, c.rcount), body, nil)
+		plain, err := c.respAead.Open(nil, vmessChunkNonce(c.respIV, c.rcount), body, nil)
 		c.rcount++
 		if err != nil {
 			c.reof = true

@@ -354,7 +354,8 @@ func fakeTrojanServer(t *testing.T, wantPassword string) (*link.Node, func()) {
 				defer c.Close()
 				c.SetDeadline(time.Now().Add(5 * time.Second))
 				br := bufio.NewReader(c)
-				// Trojan request: hex(SHA224(password)) CRLF host:port CRLF CRLF
+				// Trojan request (trojan-go/sing-box wire format):
+				// hex(SHA224(password)) CRLF CMD ATYP addr port CRLF
 				hashHex, err := br.ReadString('\r')
 				if err != nil {
 					return
@@ -364,21 +365,44 @@ func fakeTrojanServer(t *testing.T, wantPassword string) (*link.Node, func()) {
 				if hashHex != hex.EncodeToString(sum[:]) {
 					return
 				}
-				// consume the LF of the first CRLF
-				if _, err := br.ReadByte(); err != nil {
+				if _, err := br.ReadByte(); err != nil { // LF of the CRLF
 					return
 				}
-				// host:port CRLF
-				hp, err := br.ReadString('\n')
+				cmd, err := br.ReadByte()
+				if err != nil || cmd != 0x01 {
+					return
+				}
+				atyp, err := br.ReadByte()
 				if err != nil {
 					return
 				}
-				if !strings.HasSuffix(hp, "\r\n") {
+				var hostLen int
+				switch atyp {
+				case 0x01:
+					hostLen = 4
+				case 0x04:
+					hostLen = 16
+				case 0x03:
+					l := make([]byte, 1)
+					if _, err := io.ReadFull(br, l); err != nil {
+						return
+					}
+					hostLen = int(l[0])
+				default:
 					return
 				}
-				// final CRLF (from the bufio reader: it may be buffered already)
+				if _, err := io.CopyN(io.Discard, br, int64(hostLen)); err != nil {
+					return
+				}
+				port := make([]byte, 2)
+				if _, err := io.ReadFull(br, port); err != nil {
+					return
+				}
 				crlf := make([]byte, 2)
 				if _, err := io.ReadFull(br, crlf); err != nil {
+					return
+				}
+				if crlf[0] != '\r' || crlf[1] != '\n' {
 					return
 				}
 				c.Write([]byte(echoPayload))

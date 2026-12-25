@@ -38,11 +38,20 @@ func runWrap(cfg *commandConfig, args []string) error {
 	log.Info("using node", "name", node.Name, "protocol", string(node.Protocol), "addr", node.HostPort())
 
 	bypass := buildBypass(node, cfg, log)
+	if cfg.BypassDNS || storeBool(config.KeyBypassDNS) {
+		// --bypass-dns (config bypass_dns, default on): never proxy DNS
+		// traffic (UDP/TCP port 53 to any resolver).
+		base := bypass
+		bypass = func(host string, port uint16) bool {
+			return port == 53 || base(host, port)
+		}
+	}
 	return redirect.Wrap(redirect.CommandSpec{Path: args[0], Args: args[1:]}, redirect.Options{
 		Dialer:  dial,
 		Log:     log,
 		Bypass:  bypass,
 		Seccomp: cfg.Seccomp,
+		NoUDP:   cfg.NoUDP || storeBool(config.KeyNoUDP),
 	})
 }
 
@@ -179,6 +188,16 @@ func storeString(log *slog.Logger, k config.Key) string {
 	}
 	_ = store.ApplyEnv()
 	return store.GetString(k)
+}
+
+// storeBool reads a boolean config key defensively (defaults win).
+func storeBool(k config.Key) bool {
+	store, err := config.NewStore(config.DefaultPath())
+	if err != nil {
+		return false
+	}
+	_ = store.ApplyEnv()
+	return store.GetBool(k)
 }
 
 // defaultBypass keeps local and control traffic out of the proxy:

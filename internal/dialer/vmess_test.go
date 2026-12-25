@@ -52,7 +52,7 @@ func startFakeVMessServer(t *testing.T, uuid string) (addr string, sawTarget cha
 		}
 		cmdKey := vmessCmdKey(parseUUIDBytes(t, uuid))
 		authKey := vmessKDF(cmdKey, "AES Auth ID Encryption")[:16]
-		blk, _ := aes.NewCipher(authKey)
+		blk := newAesCipher(authKey)
 		plain := make([]byte, 16)
 		blk.Decrypt(plain, auid)
 		ts := int64(binary.BigEndian.Uint64(plain[0:8]))
@@ -64,7 +64,7 @@ func startFakeVMessServer(t *testing.T, uuid string) (addr string, sawTarget cha
 		}
 		lenKey := vmessKDF(cmdKey, "VMess Header AEAD Key_Length", string(auid), string(nonce))[:16]
 		lenNonce := vmessKDF(cmdKey, "VMess Header AEAD Nonce_Length", string(auid), string(nonce))[:12]
-		lb, _ := aes.NewCipher(lenKey)
+		lb := newAesCipher(lenKey)
 		la, _ := cipher.NewGCM(lb)
 		lplain, err := la.Open(nil, lenNonce, lenBlock, auid)
 		if err != nil {
@@ -72,9 +72,11 @@ func startFakeVMessServer(t *testing.T, uuid string) (addr string, sawTarget cha
 		}
 		hdrKey := vmessKDF(cmdKey, "VMess Header AEAD Key", string(auid), string(nonce))[:16]
 		hdrNonce := vmessKDF(cmdKey, "VMess Header AEAD Nonce", string(auid), string(nonce))[:12]
-		hb, _ := aes.NewCipher(hdrKey)
+		hb := newAesCipher(hdrKey)
 		ha, _ := cipher.NewGCM(hb)
-		hdrCT := make([]byte, int(binary.BigEndian.Uint16(lplain)))
+		// The length block carries the PLAINTEXT header length; the wire
+		// holds len + GCM tag.
+		hdrCT := make([]byte, int(binary.BigEndian.Uint16(lplain))+16)
 		if _, err := io.ReadFull(c, hdrCT); err != nil {
 			return
 		}
@@ -119,9 +121,9 @@ func startFakeVMessServer(t *testing.T, uuid string) (addr string, sawTarget cha
 		respLenNonce := vmessKDF(respIV[:16], "AEAD Resp Header Len IV")[:12]
 		respPayKey := vmessKDF(respKey[:16], "AEAD Resp Header Key")[:16]
 		respPayNonce := vmessKDF(respIV[:16], "AEAD Resp Header IV")[:12]
-		lrb, _ := aes.NewCipher(respLenKey)
+		lrb := newAesCipher(respLenKey)
 		rla, _ := cipher.NewGCM(lrb)
-		prb, _ := aes.NewCipher(respPayKey)
+		prb := newAesCipher(respPayKey)
 		rpa, _ := cipher.NewGCM(prb)
 		respHdrPlain := []byte{respV, 0x00, 0x00, 0x00}
 		lenCT := rla.Seal(nil, respLenNonce, []byte{0x00, byte(len(respHdrPlain))}, nil)
@@ -132,7 +134,7 @@ func startFakeVMessServer(t *testing.T, uuid string) (addr string, sawTarget cha
 		_ = cmd // command section is parsed; echo regardless for the fake
 
 		// ---- echo data chunks (masked lengths, AES-128-GCM, same key) ----
-		db, _ := aes.NewCipher(key)
+		db := newAesCipher(key)
 		dataAead, _ := cipher.NewGCM(db)
 		clientMask := vmessShake(iv)
 		var got []byte
@@ -160,22 +162,25 @@ func startFakeVMessServer(t *testing.T, uuid string) (addr string, sawTarget cha
 		if len(got) == 0 {
 			return
 		}
-		// Echo in two chunks (server→client uses respIV mask stream).
+		// Echo in two chunks (server→client uses respIV mask stream and
+		// the response key = SHA256(request key)[:16], like sing-vmess).
 		respMask := vmessShake(respIV[:16])
+		rk16 := sha256.Sum256(key)
+		respDataAead, _ := cipher.NewGCM(newAesCipher(rk16[:16]))
 		rcount := uint16(0)
 		for _, part := range [2][]byte{got[:len(got)/2], got[len(got)/2:]} {
 			l := uint16(len(part) + 16)
 			lh := make([]byte, 2)
 			binary.BigEndian.PutUint16(lh, l^nextMask(respMask))
 			c.Write(lh)
-			c.Write(dataAead.Seal(nil, vmessChunkNonce(respIV[:16], rcount), part, nil))
+			c.Write(respDataAead.Seal(nil, vmessChunkNonce(respIV[:16], rcount), part, nil))
 			rcount++
 		}
 		// Terminal chunk.
 		lh := make([]byte, 2)
 		binary.BigEndian.PutUint16(lh, uint16(16)^nextMask(respMask))
 		c.Write(lh)
-		c.Write(dataAead.Seal(nil, vmessChunkNonce(respIV[:16], rcount), nil, nil))
+		c.Write(respDataAead.Seal(nil, vmessChunkNonce(respIV[:16], rcount), nil, nil))
 	}()
 	return ln.Addr().String(), sawTarget
 }
@@ -247,4 +252,12 @@ func TestVMessRoundTrip(t *testing.T) {
 	default:
 		t.Error("server never reported the target")
 	}
+}
+
+func newAesCipher(key []byte) cipher.Block {
+	b, err := newAesCipher(key)
+	if err != nil {
+		panic(err)
+	}
+	return b
 }

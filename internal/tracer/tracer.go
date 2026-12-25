@@ -23,12 +23,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/gg-ng/gg-ng/internal/exitcode"
 	"github.com/gg-ng/gg-ng/internal/mapper"
 	"github.com/gg-ng/gg-ng/internal/relay"
 	"golang.org/x/sys/unix"
 	"log/slog"
 	"net"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -103,6 +105,16 @@ func Command(name string, args ...string) *exec.Cmd {
 // the child's exit status (nil on code 0). Run reaps the child itself;
 // do not call cmd.Wait() afterwards.
 func (t *Tracer) Run() error {
+	// Ptrace tracer relationships are recorded against the OS THREAD that
+	// forked the child (TRACEME binds the parent task, and every ptrace
+	// request must come from that same task). Go migrates goroutines
+	// between threads freely — under network load (relays spinning up
+	// threads) the trace loop can land on a different thread, every
+	// PTRACE_SYSCALL returns ESRCH and the whole child tree freezes.
+	// Pinning this goroutine to one thread for the entire run is the
+	// standard fix (same approach as Delve).
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := t.cmd.Start(); err != nil {
 		return fmt.Errorf("start child: %w", err)
 	}
@@ -178,7 +190,7 @@ func (t *Tracer) traceLoop() error {
 					return fmt.Errorf("child killed by signal %s", status.Signal())
 				}
 				if code := status.ExitStatus(); code != 0 {
-					return fmt.Errorf("child exited with code %d", code)
+					return exitcode.Error{Code: code}
 				}
 				return nil
 			}
@@ -354,7 +366,10 @@ func (t *Tracer) rewriteSockaddrArg(pid int, sockaddrPtr uintptr, addrlen uint64
 		return
 	}
 	if err := writeSockaddr(pid, sockaddrPtr, family, r.Port()); err != nil {
-		t.log.Warn("sockaddr rewrite failed", "err", err)
+		// ESRCH here means the tracee thread died between the syscall
+		// stop and the poke: the connect never completes, so nothing
+		// leaks; keep the tracer loop alive and keep going.
+		t.log.Debug("sockaddr rewrite failed", "err", err)
 	}
 }
 
@@ -379,10 +394,16 @@ func (t *Tracer) rewriteSendmsg(pid int, msghdrPtr uintptr) {
 func (t *Tracer) relayForTarget(target mapper.Target) (*relay.Relay, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if r, ok := t.relaysByTarget[target]; ok {
+	if r, ok := t.relaysByTarget[target]; ok && !r.Closed() {
 		return r, nil
 	}
-	r, err := relay.New(t.d, t.m, target, t.log)
+	// IPv6 targets must reach the relay on ::1: writeSockaddr preserves
+	// the address family when it pokes the rewritten sockaddr.
+	listenIP := "127.0.0.1"
+	if ip := net.ParseIP(target.Host); ip != nil && ip.To4() == nil {
+		listenIP = "::1"
+	}
+	r, err := relay.NewAddr(t.d, t.m, target, listenIP, t.log)
 	if err != nil {
 		return nil, err
 	}

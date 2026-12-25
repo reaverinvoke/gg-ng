@@ -3,6 +3,7 @@ package redirect
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 )
@@ -33,4 +34,23 @@ type Options struct {
 	Dialer Dialer
 	// Seccomp enables the seccomp-accelerated tracer (Linux only).
 	Seccomp bool
+	// NoUDP disables UDP support in the local relay (--no-udp).
+	NoUDP bool
+}
+
+// noUDP hides a dialer's UDP surface so relays treat the node as
+// TCP-only when the user passes --no-udp.
+type noUDP struct{ Dialer }
+
+// DialUDP always fails: UDP support is disabled.
+func (noUDP) DialUDP(string, uint16) (net.Conn, error) {
+	return nil, errors.New("udp disabled (--no-udp)")
+}
+
+// WithoutUDP wraps d unless udp support is wanted.
+func WithoutUDP(d Dialer, udp bool) Dialer {
+	if udp {
+		return d
+	}
+	return noUDP{d}
 }

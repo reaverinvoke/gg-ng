@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gg-ng/gg-ng/internal/mapper"
@@ -40,6 +41,8 @@ type Relay struct {
 	upstreams map[string]*udpUpstream
 	closeOnce sync.Once
 	done      chan struct{}
+	closed    atomic.Bool
+	active    atomic.Int64 // unix-nano of last accept or UDP datagram
 }
 
 // UDPDialer is the optional UDP relay interface a dialer may implement
@@ -94,6 +97,7 @@ func NewAddr(d Dialer, m *mapper.Mapper, target mapper.Target, listenIP string, 
 		upstreams: map[string]*udpUpstream{},
 		done:      make(chan struct{}),
 	}
+	r.active.Store(time.Now().UnixNano())
 	if ud, ok := d.(UDPDialer); ok && uerr == nil {
 		r.ud = ud
 		go r.serveUDP()
@@ -105,6 +109,13 @@ func NewAddr(d Dialer, m *mapper.Mapper, target mapper.Target, listenIP string, 
 
 // Port returns the local port the child will be pointed at.
 func (r *Relay) Port() uint16 { return r.port }
+
+// Closed reports whether the relay has been torn down (its listener no
+// longer accepts). Callers must not reuse a closed relay's port.
+func (r *Relay) Closed() bool { return r.closed.Load() }
+
+// touch records activity so the idle reaper keeps live relays.
+func (r *Relay) touch() { r.active.Store(time.Now().UnixNano()) }
 
 // Close tears the listener down and releases the mapping.
 func (r *Relay) Close() {
@@ -120,6 +131,7 @@ func (r *Relay) Close() {
 		r.upstreams = map[string]*udpUpstream{}
 		r.upMu.Unlock()
 		r.m.Delete(r.port)
+		r.closed.Store(true)
 		close(r.done)
 	})
 }
@@ -133,6 +145,7 @@ func (r *Relay) serveUDP() {
 		if err != nil {
 			return
 		}
+		r.touch()
 		up := r.upstream(from)
 		if up == nil {
 			continue
@@ -197,9 +210,14 @@ func (r *Relay) serve() {
 		case <-r.done:
 			return
 		case <-idle.C:
-			// Nothing ever connected: a dead listener would leak a port.
-			r.Close()
-			return
+			// No accepts and no UDP datagrams for 5 minutes: a dead
+			// listener would leak a port. Established pipes keep working
+			// after Close; new connections recreate the relay upstream.
+			if time.Since(time.Unix(0, r.active.Load())) >= 5*time.Minute {
+				r.Close()
+				return
+			}
+			idle.Reset(5 * time.Minute)
 		default:
 		}
 		r.ln.(*net.TCPListener).SetDeadline(time.Now().Add(200 * time.Millisecond))
@@ -211,6 +229,8 @@ func (r *Relay) serve() {
 			}
 			return
 		}
+		r.touch()
+		idle.Reset(5 * time.Minute)
 		go r.pipe(conn)
 	}
 }

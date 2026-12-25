@@ -46,6 +46,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gg-ng/gg-ng/internal/exitcode"
 	"github.com/gg-ng/gg-ng/internal/mapper"
 	"github.com/gg-ng/gg-ng/internal/relay"
 )
@@ -130,7 +131,7 @@ func Wrap(spec CommandSpec, opts Options) error {
 		log:   log,
 		job:   job,
 		netH:  netH,
-		rel:   newRelayPool(opts.Dialer, opts.Bypass, log),
+		rel:   newRelayPool(WithoutUDP(opts.Dialer, !opts.NoUDP), opts.Bypass, log),
 		ft:    newFlowTracker(),
 		flows: map[natKey]bool{},
 		rev:   map[revKey]fwdInfo{},
@@ -168,7 +169,7 @@ func Wrap(spec CommandSpec, opts Options) error {
 	if waitErr != nil {
 		var ee *exec.ExitError
 		if exitErr := asExitError(waitErr, &ee); exitErr {
-			return fmt.Errorf("child exited with code %d", ee.ExitCode())
+			return exitcode.Error{Code: ee.ExitCode()}
 		}
 		return waitErr
 	}
@@ -430,7 +431,7 @@ func (rp *relayPool) forTarget(dstIP net.IP, dstPort uint16, proto uint8) *relay
 	key := dstIP.String() + ":" + fmt.Sprint(dstPort) + "/" + fmt.Sprint(proto)
 	rp.mu.Lock()
 	defer rp.mu.Unlock()
-	if e, ok := rp.byTgt[key]; ok {
+	if e, ok := rp.byTgt[key]; ok && (e == nil || !e.r.Closed()) {
 		return e // nil = known bypass
 	}
 	if rp.bypass != nil && rp.bypass(dstIP.String(), dstPort) {

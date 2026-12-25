@@ -119,19 +119,36 @@ func (d *ssAEADDialer) DialContext(ctx context.Context, network, host string, po
 		raw.Close()
 		return nil, err
 	}
-	// The server sends its own salt first; the read key derives from it.
-	srvSalt := make([]byte, ssSaltLen(d.node.User))
-	if _, err := io.ReadFull(raw, srvSalt); err != nil {
-		raw.Close()
-		return nil, fmt.Errorf("ss read server salt: %w", err)
+	// The server's response salt is NOT sent eagerly by every server:
+	// sing-box (and libev in some paths) writes it with the first
+	// response data, after our request has flowed. Blocking here would
+	// deadlock the pipeline, so the salt is consumed lazily on the first
+	// read through ssLazyResp.
+	return &ssConn{Conn: raw, r: &ssLazyResp{conn: raw, key: key, method: d.node.User}, w: w}, nil
+}
+
+// ssLazyResp derives the read direction (server salt → subkey) lazily.
+type ssLazyResp struct {
+	conn   net.Conn
+	key    []byte
+	method string
+	r      *ssAEADReader
+}
+
+// Read initializes the read AEAD on first use, then decrypts.
+func (l *ssLazyResp) Read(p []byte) (int, error) {
+	if l.r == nil {
+		srvSalt := make([]byte, ssSaltLen(l.method))
+		if _, err := io.ReadFull(l.conn, srvSalt); err != nil {
+			return 0, fmt.Errorf("ss read server salt: %w", err)
+		}
+		dec, err := newAEAD(l.method, hkdfSHA1(l.key, srvSalt, ssKeyLen(l.method)))
+		if err != nil {
+			return 0, err
+		}
+		l.r = &ssAEADReader{conn: l.conn, aead: dec}
 	}
-	dec, err := newAEAD(d.node.User, hkdfSHA1(key, srvSalt, ssKeyLen(d.node.User)))
-	if err != nil {
-		raw.Close()
-		return nil, err
-	}
-	r := &ssAEADReader{conn: raw, aead: dec}
-	return &ssConn{Conn: raw, r: r, w: w}, nil
+	return l.r.Read(p)
 }
 
 func (d *ssAEADDialer) SupportsUDP() bool { return true }
@@ -157,12 +174,15 @@ func newAEAD(method string, key []byte) (cipher.AEAD, error) {
 	return nil, fmt.Errorf("ss: not an AEAD method: %q", method)
 }
 
-// aeadNonce builds the SIP004 nonce for AEAD operation i: a 12-byte
-// big-endian counter (bytes 4..12), incremented once per AEAD operation
-// (length blocks and payload blocks each consume one operation number).
+// aeadNonce builds the SIP004 nonce for AEAD operation i: the 12-byte
+// nonce is the LITTLE-ENDIAN encoding of the operation counter (the same
+// convention as shadowsocks-libev, shadowsocks-rust and sing: byte 0 is
+// the least significant). Length and payload blocks each consume one
+// operation number. Verified against sing-box 1.14 captures: a
+// big-endian counter is accepted by no real server.
 func aeadNonce(i uint64) []byte {
 	var n [12]byte
-	binary.BigEndian.PutUint64(n[4:], i)
+	binary.LittleEndian.PutUint64(n[0:8], i)
 	return n[:]
 }
 

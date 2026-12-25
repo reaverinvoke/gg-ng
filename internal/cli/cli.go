@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/gg-ng/gg-ng/internal/buildinfo"
+	"github.com/gg-ng/gg-ng/internal/exitcode"
 )
 
 // commandConfig gathers every user-facing knob for one invocation.
@@ -55,6 +57,12 @@ func Execute() error {
 	}
 	cfg := commandConfigFromFlags(root)
 	if err := runWrap(cfg, args[pos:]); err != nil {
+		// Propagate the child's exit status like a shell wrapper should:
+		// `gg-ng sh -c 'exit 3'` exits 3. Any other error is our own.
+		var ec exitcode.Error
+		if errors.As(err, &ec) {
+			os.Exit(ec.ExitCode())
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}

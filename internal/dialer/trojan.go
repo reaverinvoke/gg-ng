@@ -37,11 +37,20 @@ func (d *trojanDialer) DialContext(ctx context.Context, network, host string, po
 		return nil, errors.New("trojan: refusing to send password without TLS (use security=tls)")
 	}
 	sum := sha256.Sum224([]byte(d.node.Password))
+	// Wire format (trojan-go / sing-box / xray, the ecosystem standard):
+	//   hex(SHA224(password)) CRLF CMD ATYP addr port CRLF
+	// CMD 0x01 = CONNECT; ATYP/addr/port is the SOCKS5 address encoding.
+	// Note there is exactly ONE trailing CRLF — the original trojan-gfw
+	// spec had no command byte and a different trailer; verified against
+	// sing-box 1.14's transport/trojan/service.go byte-for-byte: its
+	// parser is [56-byte hash][skip 2][cmd][addr][skip 2], so a second
+	// CRLF would leak two bytes into the tunnel data.
+	addr := trojanSocksAddr(host, port)
 	var b strings.Builder
 	b.WriteString(hex.EncodeToString(sum[:]))
 	b.WriteString("\r\n")
-	b.WriteString(host)
-	b.WriteString(fmt.Sprintf(":%d\r\n", port))
+	b.WriteByte(0x01) // CMD CONNECT
+	b.Write(addr)
 	b.WriteString("\r\n")
 	if _, err := io.WriteString(conn, b.String()); err != nil {
 		conn.Close()
@@ -49,6 +58,26 @@ func (d *trojanDialer) DialContext(ctx context.Context, network, host string, po
 	}
 	// The server sends no reply: the connection is now a tunnel.
 	return conn, nil
+}
+
+// trojanSocksAddr encodes host:port in the SOCKS5 address format trojan
+// uses on the wire (ATYP 1 IPv4 / 3 domain / 4 IPv6, port big-endian).
+func trojanSocksAddr(host string, port uint16) []byte {
+	out := make([]byte, 0, 1+16+2+4)
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			out = append(out, 0x01)
+			out = append(out, v4...)
+		} else {
+			out = append(out, 0x04)
+			out = append(out, ip.To16()...)
+		}
+	} else {
+		out = append(out, 0x03, byte(len(host)))
+		out = append(out, host...)
+	}
+	out = append(out, byte(port>>8), byte(port))
+	return out
 }
 
 // vlessDialer implements the VLESS protocol header:
@@ -101,19 +130,36 @@ func (d *vlessDialer) DialContext(ctx context.Context, network, host string, por
 		conn.Close()
 		return nil, fmt.Errorf("vless header: %w", err)
 	}
-	// VLESS replies with a tiny response header: version + addons length.
-	head := make([]byte, 2)
-	if _, err := io.ReadFull(conn, head); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("vless response: %w", err)
-	}
-	if extra := int(head[1]); extra > 0 {
-		if _, err := io.CopyN(io.Discard, conn, int64(extra)); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("vless addons: %w", err)
+	// The server's response header (version + addons length) is NOT sent
+	// eagerly by every implementation: sing-box (and xray in some paths)
+	// piggy-back it on the first response data. Blocking here deadlocks
+	// against such servers, so the two bytes are consumed lazily on the
+	// first read through vlessLazyResp.
+	return &vlessLazyResp{Conn: conn}, nil
+}
+
+// vlessLazyResp consumes the VLESS response header transparently on the
+// first Read.
+type vlessLazyResp struct {
+	net.Conn
+	done bool
+}
+
+// Read strips the 2-byte response header (+addons) on first use.
+func (c *vlessLazyResp) Read(p []byte) (int, error) {
+	if !c.done {
+		c.done = true
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(c.Conn, head); err != nil {
+			return 0, fmt.Errorf("vless response: %w", err)
+		}
+		if extra := int(head[1]); extra > 0 {
+			if _, err := io.CopyN(io.Discard, c.Conn, int64(extra)); err != nil {
+				return 0, fmt.Errorf("vless addons: %w", err)
+			}
 		}
 	}
-	return conn, nil
+	return c.Conn.Read(p)
 }
 
 func (d *vlessDialer) SupportsUDP() bool { return false }

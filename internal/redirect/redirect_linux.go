@@ -23,7 +23,7 @@ func Wrap(spec CommandSpec, opts Options) error {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = os.Environ()
 	tr := tracer.New(cmd, tracer.Options{
-		Dialer:  opts.Dialer,
+		Dialer:  WithoutUDP(opts.Dialer, !opts.NoUDP),
 		Log:     opts.Log,
 		Bypass:  tracer.BypassFunc(opts.Bypass),
 		Seccomp: opts.Seccomp,

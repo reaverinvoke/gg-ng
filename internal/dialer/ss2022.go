@@ -193,18 +193,38 @@ func (d *ss2022Dialer) DialContext(ctx context.Context, network, host string, po
 		return nil, fmt.Errorf("ss2022 write request: %w", err)
 	}
 
-	// Response stream derives from the server's own salt.
-	srvSalt := make([]byte, saltLen)
-	if _, err := io.ReadFull(raw, srvSalt); err != nil {
-		raw.Close()
-		return nil, fmt.Errorf("ss2022 read server salt: %w", err)
+	// The server's response salt is written lazily (with the first
+	// response data) by sing-box and friends: derive the read direction
+	// on the first read, never eagerly, or the pipeline deadlocks.
+	return &ss2022Conn{Conn: raw, w: w, r: &ss2022LazyResp{
+		conn: raw, d: d, saltLen: saltLen, reqSalt: salt, pskLen: len(d.psk),
+	}}, nil
+}
+
+// ss2022LazyResp derives the read AEAD from the server's salt lazily.
+type ss2022LazyResp struct {
+	conn    net.Conn
+	d       *ss2022Dialer
+	saltLen int
+	reqSalt []byte
+	pskLen  int
+	r       *ss2022Reader
+}
+
+// Read initializes the read AEAD on first use, then decrypts chunks.
+func (l *ss2022LazyResp) Read(p []byte) (int, error) {
+	if l.r == nil {
+		srvSalt := make([]byte, l.saltLen)
+		if _, err := io.ReadFull(l.conn, srvSalt); err != nil {
+			return 0, fmt.Errorf("ss2022 read server salt: %w", err)
+		}
+		dec, err := l.d.aead(ss2022Subkey(l.d.psk, srvSalt, l.pskLen))
+		if err != nil {
+			return 0, err
+		}
+		l.r = &ss2022Reader{conn: l.conn, aead: dec, reqSalt: l.reqSalt, pskLen: l.pskLen}
 	}
-	dec, err := d.aead(ss2022Subkey(d.psk, srvSalt, len(d.psk)))
-	if err != nil {
-		raw.Close()
-		return nil, err
-	}
-	return &ss2022Conn{Conn: raw, w: w, r: &ss2022Reader{conn: raw, aead: dec, reqSalt: salt, pskLen: len(d.psk)}}, nil
+	return l.r.Read(p)
 }
 
 // ss2022Reader decrypts the response stream and validates the header.
@@ -312,7 +332,7 @@ func randByte() byte {
 type ss2022Conn struct {
 	net.Conn
 	w *ss2022Writer
-	r *ss2022Reader
+	r io.Reader // *ss2022Reader or *ss2022LazyResp (read AEAD derived lazily)
 }
 
 func (c *ss2022Conn) Read(b []byte) (int, error) { return c.r.Read(b) }
