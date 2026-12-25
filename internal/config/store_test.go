@@ -141,7 +141,7 @@ func TestDefaultPathXDG(t *testing.T) {
 		}
 	}
 	t.Setenv("GG_CONFIG", "/custom/path.toml")
-	if got := DefaultPath(); got != filepath.FromSlash("/custom/path.toml") {
+	if got := DefaultPath(); got != "/custom/path.toml" {
 		t.Errorf("GG_CONFIG override = %q", got)
 	}
 }
