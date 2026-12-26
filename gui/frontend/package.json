@@ -1,0 +1,12 @@
+{
+  "name": "gg-ng-gui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/main.js --bundle --format=esm --outfile=dist/main.js --minify --loader:.html=copy --asset-names=[name]-[hash]"
+  },
+  "devDependencies": {
+    "@wailsio/runtime": "^3.2.0",
+    "esbuild": "^0.25.0"
+  }
+}

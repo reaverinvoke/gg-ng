@@ -1,4 +1,4 @@
-// Command ggng-gui serves the gg-ng dashboard: a local web app to manage
+// Command ggngd serves the headless the gg-ng dashboard: a local web app to manage
 // proxy relays over any supported protocol (ss/ss2022/trojan/vless/vmess/
 // ssh/socks/http, payload injection, REALITY...).
 package main
@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	gui "github.com/gg-ng/gg-ng/gui"
+	headless "github.com/gg-ng/gg-ng/gui/headless"
 )
 
 func main() {
@@ -32,7 +32,7 @@ func main() {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
-	m := gui.NewManager()
+	m := headless.NewManager()
 	h := m.Handler(log)
 	if *defaultNode != "" {
 		h = withDefaults(h, *defaultNode, int(*defaultPort))

@@ -16,3 +16,7 @@
 # crash dumps
 /core
 /core.*
+
+# frontend deps
+node_modules/
+core

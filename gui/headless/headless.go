@@ -2,11 +2,12 @@
 // share-links into live local proxies (SOCKS/HTTP through any supported
 // node) and probes connectivity — the library consumed by a second module,
 // with no CLI in sight.
-package gui
+package headless
 
 import (
 	"context"
 	"embed"
+	"os"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -207,4 +208,24 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Listen serves the REST dashboard on addr until the process exits.
+func Listen(h http.Handler, addr string) error {
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	return srv.ListenAndServe()
+}
+
+// WithDefaults preloads the dashboard form from flags (also via GG_NODE).
+func WithDefaults(next http.Handler, node string, port int) http.Handler {
+	if node == "" {
+		node = os.Getenv("GG_NODE")
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("X-GG-Default-Node", node)
+			w.Header().Set("X-GG-Default-Port", strconv.Itoa(port))
+		}
+		next.ServeHTTP(w, r)
+	})
 }

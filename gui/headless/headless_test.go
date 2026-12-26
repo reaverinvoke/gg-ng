@@ -1,4 +1,4 @@
-package gui
+package headless
 
 // API lifecycle against httptest: invalid link → 400, valid link → relay
 // starts and lists, DELETE stops it. The relay binds a loopback port; the

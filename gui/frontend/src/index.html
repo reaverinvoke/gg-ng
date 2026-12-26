@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gg-ng</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">⚡</div>
+        <div class="brand-name">gg-ng</div>
+      </div>
+      <nav id="nav">
+        <button class="nav-item active" data-page="estado"><span class="ico">◆</span>Estado</button>
+        <button class="nav-item" data-page="modos"><span class="ico">⚙</span>Modos</button>
+        <button class="nav-item" data-page="apps"><span class="ico">▣</span>Aplicaciones</button>
+        <button class="nav-item" data-page="registro"><span class="ico">≡</span>Registro</button>
+        <button class="nav-item" data-page="ajustes"><span class="ico">✦</span>Ajustes</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="side-status" class="side-chip off">DESCONECTADO</div>
+        <div id="side-version" class="side-version"></div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <!-- ============ ESTADO ============ -->
+      <section class="page active" id="page-estado">
+        <h1>Estado de la conexión</h1>
+        <div class="card hero">
+          <div class="hero-main">
+            <div id="status-chip" class="chip off">DESCONECTADO</div>
+            <div class="hero-title" id="hero-node">Sin nodo activo</div>
+            <div class="hero-sub" id="hero-addr">Pega un share-link o usa una suscripción para empezar</div>
+          </div>
+          <div class="hero-stats">
+            <div class="stat"><div class="stat-v" id="stat-latency">—</div><div class="stat-l">latencia</div></div>
+            <div class="stat"><div class="stat-v" id="stat-ip">—</div><div class="stat-l">IP de salida</div></div>
+            <div class="stat"><div class="stat-v" id="stat-conns">0</div><div class="stat-l">conexiones</div></div>
+          </div>
+          <button id="btn-probe" class="btn primary">Probar nodo</button>
+        </div>
+
+        <div class="card">
+          <h2>Nodos</h2>
+          <div id="nodes-list" class="nodes"></div>
+          <div class="row">
+            <input id="input-link" class="grow" type="text" spellcheck="false"
+                   placeholder="ss:// · ssh:// · trojan:// · vless:// · vmess:// · socks:// · http://">
+            <button id="btn-add-node" class="btn primary">Añadir y activar</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Suscripción</h2>
+          <div class="row">
+            <input id="input-sub" class="grow" type="text" spellcheck="false" placeholder="https://… (URL de suscripción)">
+            <button id="btn-save-sub" class="btn">Guardar</button>
+            <button id="btn-refresh-sub" class="btn ghost">Actualizar</button>
+          </div>
+          <div id="sub-nodes" class="nodes"></div>
+        </div>
+      </section>
+
+      <!-- ============ MODOS ============ -->
+      <section class="page" id="page-modos">
+        <h1>Modos de uso</h1>
+        <div class="modes">
+          <div class="card mode-card">
+            <div class="mode-head"><span class="ico">▣</span><h2>Proxy local</h2></div>
+            <p class="mode-desc">SOCKS5 y HTTP en un puerto de tu máquina. Cualquier app que acepte proxy puede usarlo.</p>
+            <label class="lbl">Puerto local <input id="mode-port" type="number" min="1" max="65535" value="10800"></label>
+            <label class="chk"><input id="mode-lan" type="checkbox"> Compartir en LAN (0.0.0.0)</label>
+            <label class="chk"><input id="mode-system" type="checkbox"> Aplicar como proxy del sistema (GNOME)</label>
+            <div class="mode-actions">
+              <button id="btn-start-proxy" class="btn primary">Iniciar</button>
+              <button id="btn-stop-proxy" class="btn danger">Detener</button>
+            </div>
+            <div id="mode-relay-state" class="mode-state">Detenido</div>
+          </div>
+
+          <div class="card mode-card">
+            <div class="mode-head"><span class="ico">⇢</span><h2>Aplicaciones específicas</h2></div>
+            <p class="mode-desc">Lanza cualquier programa con todo su tráfico (TCP) redirigido por el nodo activo, sin tocar el resto del sistema.</p>
+            <div class="mode-actions"><button class="btn ghost" data-goto="apps">Ir a Aplicaciones →</button></div>
+            <div id="mode-apps-state" class="mode-state">—</div>
+          </div>
+
+          <div class="card mode-card">
+            <div class="mode-head"><span class="ico">◈</span><h2>Sistema completo</h2></div>
+            <p class="mode-desc">Marca «Aplicar como proxy del sistema» en Proxy local: GNOME enruta las apps que respetan el proxy de sistema. Para un túnel total (TUN) se requieren permisos de root.</p>
+            <div id="mode-system-state" class="mode-state">Requiere iniciar Proxy local con la casilla marcada</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ APLICACIONES ============ -->
+      <section class="page" id="page-apps">
+        <h1>Aplicaciones a través del túnel</h1>
+        <div class="card">
+          <h2>Lanzar con túnel</h2>
+          <p class="hint">El comando corre envuelto por el tracer de gg-ng (ptrace): sus conexiones TCP salen por el nodo activo. Ejemplos: <code>curl https://ifconfig.me</code>, <code>firefox --private-window</code></p>
+          <div class="row">
+            <input id="input-cmd" class="grow" type="text" spellcheck="false" placeholder="comando a ejecutar">
+            <button id="btn-launch" class="btn primary">Lanzar</button>
+          </div>
+          <div id="recents" class="recents"></div>
+        </div>
+        <div class="card">
+          <h2>En ejecución</h2>
+          <div class="table-wrap"><table class="tbl" id="apps-table">
+            <thead><tr><th>#</th><th>Comando</th><th>Tiempo</th><th>Estado</th><th></th></tr></thead>
+            <tbody id="apps-body"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- ============ REGISTRO ============ -->
+      <section class="page" id="page-registro">
+        <h1>Registro de actividad</h1>
+        <div class="card"><div id="log" class="log"></div></div>
+      </section>
+
+      <!-- ============ AJUSTES ============ -->
+      <section class="page" id="page-ajustes">
+        <h1>Ajustes</h1>
+        <div class="card">
+          <h2>Apariencia</h2>
+          <p class="hint">Color de acento del panel.</p>
+          <div class="accents">
+            <button class="accent selected" data-accent="warp" style="--c:#f6821f" title="WARP"></button>
+            <button class="accent" data-accent="aurora" style="--c:#4f8cff" title="Aurora"></button>
+            <button class="accent" data-accent="lime" style="--c:#2fbf71" title="Lima"></button>
+            <button class="accent" data-accent="rose" style="--c:#ff5c8a" title="Rosa"></button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Acerca de</h2>
+          <p class="hint" id="about-text"></p>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

@@ -18,6 +18,43 @@ Why **-ng** (like proxychains4-ng)? Because gg-ng fixes the classic limitations 
 
 [README](README.md) | [中文文档](README_zh.md)
 
+
+## GUI de escritorio (Wails v3) — estilo pywarp
+
+La app de escritorio `ggng-gui` está construida con **Wails v3** (backend Go
++ WebKitGTK) y adapta los modos de [pywarp](https://github.com/saeedmasoudie/pywarp)
+a este motor:
+
+| Modo pywarp | Equivalente en gg-ng |
+|---|---|
+| Proxy local de WARP | **Proxy local**: SOCKS5 + HTTP en un puerto, con detección automática de protocolo |
+| Split tunnel avanzado por app (sing-box) | **Aplicaciones**: lanza cualquier programa envuelto por el tracer ptrace de gg-ng, sin sing-box |
+| Túnel completo del sistema | **Sistema completo**: proxy de sistema GNOME vía `gsettings` (un túnel TUN total requeriría root) |
+| Compartir por LAN | casilla **Compartir en LAN** (bind 0.0.0.0) |
+| Smart Route | **Probar nodo**: latencia + IP de salida a través del nodo activo (cloudflare trace) |
+
+**Estado** — nodo activo, latencia, IP de salida y gestión de nodos/suscripciones:
+
+<p align="center"><img src="docs/screenshots/estado.png" alt="Estado" width="720"></p>
+
+**Modos** — proxy local / LAN / proxy del sistema, aplicaciones por-app y sistema completo:
+
+<p align="center"><img src="docs/screenshots/modos.png" alt="Modos" width="720"></p>
+
+**Aplicaciones** — lanzar programas con todo su tráfico TCP por el túnel:
+
+<p align="center"><img src="docs/screenshots/apps.png" alt="Aplicaciones" width="720"></p>
+
+**Registro** — log de actividad en vivo:
+
+<p align="center"><img src="docs/screenshots/registro.png" alt="Registro" width="720"></p>
+
+**Ajustes** — acentos de tema:
+
+<p align="center"><img src="docs/screenshots/ajustes.png" alt="Ajustes" width="720"></p>
+
+La lógica compartida vive en `gui/headless` (misma API que consume el
+servidor REST sin cabeza `ggngd --serve`).
 ## How it works
 
 gg-ng starts your command as a child and follows it with `ptrace`:
