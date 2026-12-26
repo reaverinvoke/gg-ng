@@ -12,3 +12,7 @@
 .idea/
 .vscode/
 .DS_Store
+
+# crash dumps
+/core
+/core.*

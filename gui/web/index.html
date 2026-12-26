@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gg-ng · Panel</title>
+<style>
+  :root {
+    --bg: #0e1117; --card: #161b25; --line: #232a37; --text: #e6e9f0;
+    --muted: #8b93a7; --accent: #4f8cff; --ok: #2fbf71; --warn: #ffb224; --bad: #ff5c5c;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 62rem; margin: 0 auto; padding: clamp(1rem, 3vw, 2rem); }
+  header h1 { font-size: clamp(1.4rem, 4vw, 2rem); margin: 0 0 .2rem; }
+  header p { color: var(--muted); margin: 0 0 1.2rem; font-size: .95rem; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: clamp(1rem, 2.5vw, 1.4rem); margin-bottom: 1.2rem;
+  }
+  label { display: block; color: var(--muted); font-size: .85rem; margin: .7rem 0 .25rem; }
+  textarea, input {
+    width: 100%; background: #0b0e14; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: .6rem .8rem; font: .9rem/1.4 ui-monospace, monospace;
+  }
+  textarea { min-height: 5.5rem; resize: vertical; }
+  .row { display: flex; gap: .8rem; flex-wrap: wrap; align-items: flex-end; }
+  .row > div { flex: 1 1 10rem; }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+    padding: .6rem 1.1rem; font-weight: 600; cursor: pointer; font-size: .95rem;
+  }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+  button.danger { background: transparent; border: 1px solid var(--bad); color: var(--bad); padding: .3rem .7rem; font-size: .85rem; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .msg { font-size: .9rem; margin-top: .6rem; min-height: 1.2rem; }
+  .msg.ok { color: var(--ok); } .msg.bad { color: var(--bad); }
+  .relays { display: grid; gap: .8rem; }
+  @media (min-width: 640px) { .relays { grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); } }
+  .relay { border: 1px solid var(--line); border-radius: var(--radius); padding: .9rem 1rem; background: #10141d; }
+  .relay h3 { margin: 0 0 .3rem; font-size: 1rem; word-break: break-all; }
+  .meta { color: var(--muted); font-size: .85rem; line-height: 1.6; }
+  .chip { display: inline-block; border-radius: 999px; padding: .1rem .6rem; font-size: .75rem; font-weight: 700; }
+  .chip.on { background: #103826; color: var(--ok); }
+  .foot { color: var(--muted); font-size: .8rem; text-align: center; padding: 1rem 0 2rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>gg-ng · Panel</h1>
+    <p>Convierte un share-link en un proxy local (SOCKS/HTTP) y prueba la conectividad. Todo corre en tu máquina.</p>
+  </header>
+
+  <section class="card">
+    <label for="link">Share-link (ss:// · ssh:// · trojan:// · vless:// · vmess:// · socks:// · http://)</label>
+    <textarea id="link" placeholder="ssh://user:pass@host:22?payload=GET%20%2F%20HTTP%2F1.1%5Bcrlf%5D%5Bcrlf%5D"></textarea>
+    <div class="row">
+      <div>
+        <label for="port">Puerto local</label>
+        <input id="port" type="number" min="1" max="65535" value="10800">
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="start">Iniciar relay</button>
+      </div>
+      <div>
+        <label>Destino de prueba (host:puerto)</label>
+        <input id="target" value="www.cloudflare.com:443">
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="probe" class="ghost">Probar nodo</button>
+      </div>
+    </div>
+    <div id="msg" class="msg" role="status" aria-live="polite"></div>
+  </section>
+
+  <section>
+    <div class="relays" id="relays"></div>
+  </section>
+
+  <div class="foot">gg-ng · librería, CLI y GUI modulares</div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const msg = (text, ok) => { const el = $('msg'); el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'bad'); };
+
+async function api(method, url, body) {
+  const res = await fetch(url, {
+    method, headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function refresh() {
+  try {
+    const relays = await api('GET', '/api/relays');
+    const host = $('relays');
+    host.textContent = '';
+    if (!relays.length) {
+      host.innerHTML = '<div class="meta" style="grid-column:1/-1">Sin relays activos. Pega un link arriba y pulsa «Iniciar relay».</div>';
+      return;
+    }
+    for (const r of relays) {
+      const el = document.createElement('div');
+      el.className = 'relay';
+      el.innerHTML = `
+        <h3></h3>
+        <div class="meta">
+          <span class="chip on">ACTIVO</span>
+          <span class="chip">${r.protocol}</span>
+          <br>Puerto <b>${r.port}</b> · ${r.addr || ''}
+          <br>Activo ${r.uptime}s · conexiones ${r.conns}
+        </div>
+        <button class="danger" style="margin-top:.6rem">Detener</button>`;
+      el.querySelector('h3').textContent = r.name || 'sin nombre';
+      el.querySelector('button').onclick = async () => {
+        try {
+          await api('DELETE', '/api/relays/' + r.port);
+          await refresh();
+        } catch (e) { msg(e.message, false); }
+      };
+      host.appendChild(el);
+    }
+  } catch (e) {
+    host.textContent = '';
+    host.innerHTML = '<div class="meta">API no disponible: ' + e.message + '</div>';
+  }
+}
+
+$('start').onclick = async () => {
+  const link = $('link').value.trim();
+  const port = parseInt($('port').value, 10);
+  if (!link) return msg('Pega un share-link primero.', false);
+  if (!port || port < 1 || port > 65535) return msg('Puerto inválido (1-65535).', false);
+  $('start').disabled = true;
+  try {
+    await api('POST', '/api/relays', { link, port });
+    msg('Relay activo en 127.0.0.1:' + port + ' — úsalo como socks5://127.0.0.1:' + port + ' o http://127.0.0.1:' + port, true);
+    await refresh();
+  } catch (e) { msg(e.message, false); }
+  $('start').disabled = false;
+};
+
+$('probe').onclick = async () => {
+  const link = $('link').value.trim();
+  const target = $('target').value.trim();
+  if (!link) return msg('Pega un share-link primero.', false);
+  $('probe').disabled = true;
+  try {
+    const r = await api('POST', '/api/probe', { link, target });
+    if (r.ok) msg('✓ ' + (r.node || 'nodo') + ' → ' + target + ' en ' + r.ms + ' ms', true);
+    else msg('✗ ' + (r.error || 'sin respuesta'), false);
+  } catch (e) { msg(e.message, false); }
+  $('probe').disabled = false;
+};
+
+// Defaults from flags (--node / --port) via response headers.
+fetch('/').then((res) => {
+  const n = res.headers.get('X-GG-Default-Node');
+  const p = res.headers.get('X-GG-Default-Port');
+  if (n) $('link').value = n;
+  if (p) $('port').value = p;
+}).then(refresh);
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-# gg-ng — Informe de testeo con servicios reales de internet (v0.4.0-test)
+# gg-ng — Informe de testeo con servicios reales de internet (v0.5.0-test)
 
 Metodología: **sing-box v1.14.11** como servidor real de todos los protocolos
 (socks5/http/ss/ss2022/trojan/vless/vmess, transports ws, REALITY), corriendo
@@ -75,6 +75,34 @@ clean-room no testeadas contra servidores reales)
 | config-file persistido | ❌ ver (posible bug en `config -w` + env) — pendiente |
 | DNS-UDP proxyado | ❌ en este sandbox (1.1.1.1:53 UDP saliente con reescritura) — pendiente |
 
+## Ronda 3: modularización + formatos HTTPCustom + GUI
+
+La base de código se dividió en tres módulos Go (go.work, sin monolito):
+- **librería** = módulo raíz `github.com/gg-ng/gg-ng` con los paquetes
+  públicos `link`, `transport`, `dialer`, `relay`, `localproxy`, `tracer`,
+  `mapper`, `sub`, `selector`, `redirect`, `exitcode`, `config`, `buildinfo`;
+- **CLI** = `cli/` (`github.com/gg-ng/gg-ng/cli`, binario `cli/cmd/gg-ng`);
+- **GUI** = `gui/` (`github.com/gg-ng/gg-ng/gui`, binario `gui/cmd/ggng-gui`):
+  dashboard web embebido (go:embed) + API REST (`/api/relays`,
+  `/api/probe`, `/api/status`) que expone cada nodo como proxy local
+  SOCKS/HTTP con detección automática (`localproxy`).
+
+Formatos nuevos (estilo HTTPCustom), todos testeados unitariamente y varios
+también contra servicios reales:
+- **ssh://** (túnel direct-tcpip por x/crypto/ssh): password, clave PEM/
+  base64/fichero (+passphrase), combos con proxy CONNECT / TLS-SNI /
+  payload; salto automático al banner SSH tras la inyección.
+- **payload HTTP**: plantilla con placeholders ([crlf] [cr] [lf] [host]
+  [port] [method] [ua] [auth] [rand=N] [split] [delay=ms]), espera de
+  confirmación (`wait=`) con push-back de los bytes leídos.
+- **proxy CONNECT** encadenable a cualquier esquema (`proxy=http://...`).
+- **localproxy**: servidor SOCKS4/4a/5 + HTTP CONNECT/absolute-URI sobre
+  cualquier dialer.
+
+E2E real verificado: matriz 12/12 contra sing-box; relays creados por la API
+de la GUI y tráfico real a través de ellos (ss2022 por HTTP-proxy y trojan
+por SOCKS5 con curl).
+
 ## Pendiente
 
 - ss2022 con cadena de identidades (EIH): IMPLEMENTADO (TCP y UDP) según el
@@ -85,6 +113,21 @@ clean-room no testeadas contra servidores reales)
   que la validación E2E de la cadena no es posible contra este servidor.
 - Verificar `--seccomp`, `--no-udp` (semántica) y config-file.
 - La ruta Windows se valida a nivel build/CI (no ejecutable en este sandbox).
+- REALITY/vision: flake residual ~10% en el splice XTLS (carrera de timing
+  al drenar los buffers internos del TLS en vuelo). El drain del *Conn
+  embebido de utls ya está corregido y verificado por reflejo; queda la
+  ventana entre el registro Direct y el cambio de socket. 9/10 sin fallo
+  tras el fix; en investigación.
+
+17. **localproxy socks5 greeting desalineado**: handle() consumía el byte
+    de versión y socks5() lo re-leía; con clientes que ofrecen 2 métodos
+    (curl) el stream se desplazaba un byte y todo CONNECT respondía
+    "command not supported". Corregido leyendo nmethods+methods tras el
+    ver ya consumido.
+18. **Drain de reflejo en el splice XTLS**: los buffers input/rawInput del
+    UConn de utls viven en el `*tls.Conn` EMBEBIDO — FieldByName no los
+    alcanzaba y los bytes spliced se perdían (flake "bad record MAC").
+    Ahora el drain desciende al Conn embebido (test de reflejo incluido).
 
 ## Bugs reales encontrados y corregidos — ronda 2 (ss2022 + REALITY)
 

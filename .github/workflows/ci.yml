@@ -32,7 +32,7 @@ jobs:
         run: |
           VERSION=$(git describe --tags --always 2>/dev/null || echo dev)
           COMMIT=$(git rev-parse --short HEAD)
-          go build -trimpath -ldflags "-s -w -X github.com/gg-ng/gg-ng/internal/buildinfo.Version=$VERSION -X github.com/gg-ng/gg-ng/internal/buildinfo.Commit=$COMMIT" -o gg-ng ./cmd/gg-ng
+          go build -trimpath -ldflags "-s -w -X github.com/gg-ng/gg-ng/buildinfo.Version=$VERSION -X github.com/gg-ng/gg-ng/buildinfo.Commit=$COMMIT" -o gg-ng ./cli/cmd/gg-ng
       - name: Smoke test
         shell: bash
         run: |
@@ -59,8 +59,8 @@ jobs:
             if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
             out=dist/gg-ng-$GOOS-$GOARCH$ext
             CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -trimpath \
-              -ldflags "-s -w -X github.com/gg-ng/gg-ng/internal/buildinfo.Version=$VERSION -X github.com/gg-ng/gg-ng/internal/buildinfo.Commit=$COMMIT" \
-              -o $out ./cmd/gg-ng
+              -ldflags "-s -w -X github.com/gg-ng/gg-ng/buildinfo.Version=$VERSION -X github.com/gg-ng/gg-ng/buildinfo.Commit=$COMMIT" \
+              -o $out ./cli/cmd/gg-ng
           done
           cd dist && sha256sum gg-ng-* > SHA256SUMS
       - uses: softprops/action-gh-release@v2
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27"
-      - run: go test -race -count=1 ./internal/link/ ./internal/sub/ ./internal/selector/ ./internal/mapper/ ./internal/config/
+      - run: go test -race -count=1 ./link/ ./sub/ ./selector/ ./mapper/ ./config/
 
   arm64-build:
     name: build (arm64)

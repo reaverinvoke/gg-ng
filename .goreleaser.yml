@@ -5,7 +5,7 @@ before:
 
 builds:
   - id: gg-ng
-    main: ./cmd/gg-ng
+    main: ./cli/cmd/gg-ng
     binary: gg-ng
     env: [CGO_ENABLED=0]
     goos: [linux]
@@ -13,8 +13,8 @@ builds:
     flags: [-trimpath]
     ldflags:
       - -s -w
-      - -X github.com/gg-ng/gg-ng/internal/buildinfo.Version={{.Version}}
-      - -X github.com/gg-ng/gg-ng/internal/buildinfo.Commit={{.ShortCommit}}
+      - -X github.com/gg-ng/gg-ng/buildinfo.Version={{.Version}}
+      - -X github.com/gg-ng/gg-ng/buildinfo.Commit={{.ShortCommit}}
 
 archives:
   - id: default

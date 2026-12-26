@@ -177,3 +177,40 @@ external YAML dependency), **Surge `[Proxy]`**, **Quantumult X
 MIT — see [LICENSE](LICENSE).
 
 gg-ng is an independent clean-room implementation: only the public documentation and protocol specifications of the original tool were consulted, never its source code.
+
+## Arquitectura: librería + CLI + GUI (go.work)
+
+```
+go.work
+├── (raíz)  github.com/gg-ng/gg-ng      ← LA LIBRERÍA
+│   ├── link/       parsing de share-links (ss/ss2022/trojan/vless/vmess/
+│   │               ssh/socks/http), parámetros payload/proxy/key comunes
+│   ├── transport/  tcp, tls/sni, REALITY (uTLS), ws, grpc, Vision XTLS,
+│   │               payload HTTP (HTTPCustom), proxy CONNECT
+│   ├── dialer/     protocolos: ss, ss2022, trojan, vless, vmess, ssh,
+│   │               socks4/5, http
+│   ├── localproxy/ servidor SOCKS4/4a/5 + HTTP CONNECT sobre cualquier
+│   │               dialer (auto-detección del primer byte)
+│   └── relay/ tracer/ mapper/ sub/ selector/ redirect/ exitcode/
+│               config/ buildinfo/
+├── cli/    github.com/gg-ng/gg-ng/cli  ← CLI (binario cli/cmd/gg-ng)
+└── gui/    github.com/gg-ng/gg-ng/gui  ← GUI web (binario gui/cmd/ggng-gui)
+           dashboard embebido + API REST (inicia/para proxies locales,
+           prueba conectividad), consumiendo SOLO la librería raíz
+```
+
+La librería no importa ni a la CLI ni a la GUI; la GUI no importa la CLI.
+`go build ./...` desde la raíz compila los tres módulos (workspace).
+
+### Formatos HTTPCustom soportados
+
+```
+ssh://user:pass@host:22                      # SSH direct-tcpip
+ssh://user@host:22?key=<pem|b64|path>&keypass=...
+ssh://user:pass@host:22?payload=<...>&wait=ok          # inyección + SSH
+vless://...?payload=GET / HTTP/1.1[crlf][crlf]&proxy=http://front:8080
+```
+Placeholders del payload: `[crlf] [cr] [lf] [lfcr] [tab] [method]
+[protocol] [host] [port] [ua] [user] [pass] [auth] [rand] [rand=N]
+[split] [delay=ms]`. Orden de la cadena: proxy CONNECT → TLS/SNI →
+payload → protocolo. `ggng-gui --listen 127.0.0.1:7654` y abre el panel.
