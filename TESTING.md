@@ -103,6 +103,30 @@ E2E real verificado: matriz 12/12 contra sing-box; relays creados por la API
 de la GUI y tráfico real a través de ellos (ss2022 por HTTP-proxy y trojan
 por SOCKS5 con curl).
 
+## Ronda 4: GUI de escritorio en Wails v3 (modos pywarp)
+
+- La app `ggng-gui` se reconstruyó sobre **Wails v3.2** (tag gtk3: GTK3 +
+  WebKit2GTK-4.1). Servicio Go con 16 métodos enlazados; UI vanilla JS
+  (esbuild + @wailsio/runtime).
+- **Compilación para Ubuntu 22.04 sin root**: sysroot jammy extraído de
+  los .deb de Ubuntu (release+updates+security), compilación con
+  `gcc --sysroot` + `pkg-config` del sysroot y `-tags gtk3`. Binario
+  resultante con glibc máxima requerida **2.34** (compatible con 22.04+).
+  Pitfall resuelto: Wails v3.2 exige WebKitGTK ≥ 2.40 en el backend gtk3
+  (webkit_uri_scheme_request_get_http_body) — jammy-release trae 2.36;
+  se usaron los updates/security (2.50.4).
+- **Ejecución en el sandbox**: la app arranca (Wails + WebKit 2.50,
+  loader de jammy + WEBKIT_EXEC_PATH) pero el spawn de los helpers de
+  WebKit apunta a /usr/lib/... (ruta del sistema destino); sin root no
+  puede crearse ese directorio en el sandbox, por lo que el proceso
+  aborta justo al crear la ventana. En Ubuntu 22.04 real esa ruta la
+  provee libwebkit2gtk-4.1-0 y no aplica esta limitación.
+- **Capturas de pantalla** (docs/screenshots): tomadas del frontend real
+  (el mismo que embebe el binario) con el backend demo en navegador
+  headless a 1280x800 — estado, modos, aplicaciones, registro y ajustes.
+- Empaquetado verificado: tar autocontenido + .deb (control, desktop
+  file, icono, copyright) construidos con dpkg-deb --root-owner-group.
+
 ## Pendiente
 
 - ss2022 con cadena de identidades (EIH): IMPLEMENTADO (TCP y UDP) según el
